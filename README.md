@@ -4,6 +4,9 @@ Multi-agent B2B onboarding diagnostics assistant built with **LangGraph**, **Fas
 
 It ingests raw customer setup logs across SSO, webhooks, API auth, CORS/networking, rate limits, and TLS/DNS—deterministically scrubbing secrets before any LLM call, retrieving grounded runbook chunks, and verifying every cited quote against local Markdown docs.
 
+**Live Demo:** [onboarding-blocker-agent.onrender.com](https://www.google.com/search?q=https%3A%2F%2Fonboarding-blocker-agent.onrender.com) · **API Docs:** [Swagger UI](https://www.google.com/search?q=https%3A%2F%2Fonboarding-blocker-agent.onrender.com%2Fdocs)
+
+
 
 
 
