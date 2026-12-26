@@ -1,6 +1,8 @@
 .env
 .env.*
 !.env.example
+gdrive-service-account.json
+*-service-account.json
 .checkpoints/
 static/*.bak
 .venv/

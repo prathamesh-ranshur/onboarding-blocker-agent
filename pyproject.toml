@@ -17,6 +17,8 @@ dependencies = [
     "langchain-redis>=0.2.0",
     "redis>=5.2.0",
     "mcp>=2.0.0,<3.0.0",
+    "google-api-python-client>=2.204.1",
+    "google-auth>=2.63.7",
 ]
 
 [dependency-groups]
