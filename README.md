@@ -1,106 +1,207 @@
-# Multi-Agent B2B Onboarding Blocker Agent (RAG + CAG + Redis)
+# Onboarding Blocker Agent
 
-Production-grade B2B onboarding diagnostics engine built with **LangGraph**, **Google Gemini (`langchain-google-genai>=4.6.1`)**, **Redis Stack (`langchain-redis`)**, **FastAPI**, and **MCP Python SDK v2 (`MCPServer`)**.
+Multi-agent B2B onboarding diagnostics assistant built with **LangGraph**, **FastAPI**, **Gemini**, **ChromaDB**, optional **Redis Cloud**, **Google Drive sync**, and **MCP Python SDK v2**.
+
+It ingests raw customer setup logs across SSO, webhooks, API auth, CORS/networking, rate limits, and TLS/DNS—deterministically scrubbing secrets before any LLM call, retrieving grounded runbook chunks, and verifying every cited quote against local Markdown docs.
+
+
+
+
+
+
+
 
 ## Architecture
 
 ```mermaid
-flowchart TD
-    A["Raw Customer Setup Log (FastAPI / MCP v2)"] --> B["Deterministic Regex Redactor (Zero LLM)"]
-    B --> C{"Redis / TTL Exact & Semantic Cache"}
-    C -- "Cache Hit" --> H["Verified DiagnoseResponse"]
-    C -- "Cache Miss" --> D["Fast Triage Agent (GEMINI_FAST_MODEL)"]
-    D --> E["Hybrid RAG Retriever (RedisVectorStore / BM25+Cosine)"]
-    E --> F{"Conditional Router"}
-    F --> F1["SSO Specialist (GEMINI_PRO + CAG)"]
-    F --> F2["Webhooks Specialist (GEMINI_PRO + CAG)"]
-    F --> F3["API Auth Specialist (GEMINI_PRO + CAG)"]
-    F --> F4["CORS & Network Specialist (GEMINI_PRO + CAG)"]
-    F1 & F2 & F3 & F4 --> G["Deterministic Python Citation Verifier"]
-    G -- "Verified" --> I["Store in Exact + Semantic Cache"] --> H
-    G -- "Failed (Retry 1)" --> E
-    G -- "Failed (Max Retries)" --> J["Escalate to Human FDE"] --> H
+flowchart LR
+    D0["Google Drive Runbooks"] -->|"sync_drive_docs.py"| KB["docs/*.md"]
+    A["Raw Customer Log"] --> B["1. Redact (Regex, Zero-LLM)"]
+    B --> C["2. Cache (Redis / In-Memory TTL)"]
+    C -->|"Hit"| G["Return Verified Diagnosis"]
+    C -->|"Miss"| D["3. Triage + Prompt-Injection Guardrail"]
+    D -->|"Blocked"| X["400 / Halted Safely"]
+    D --> E["4. RAG (ChromaDB Local / Redis Vector Store)"]
+    KB --> E
+    E --> F["5. Specialist (Gemini)"]
+    F --> H["6. Deterministic Citation Verifier"]
+    H --> G
 ```
 
-## Quickstart (Windows PowerShell / macOS / Linux)
+## Key Features
 
+- **Zero-trust secret redaction:** Idempotent regex scrubber removes API keys, bearer tokens, webhook secrets, and emails before any LLM call.
+- **Persistent local RAG + optional Redis caching:** Uses **ChromaDB** (`VECTOR_BACKEND=auto` → `chroma`) for disk-backed vector search at `$0`, plus optional **Redis Cloud / Upstash** (`REDIS_URL`) for distributed exact/semantic response caching (automatically falls back to in-memory TTL cache when `SKIP_REDIS=true`).
+- **Google Drive runbook sync:** `scripts/sync_drive_docs.py` pulls `.md` runbooks from a shared Google Drive folder into `docs/` (with path-traversal checks) and triggers `POST /docs/reindex`.
+- **6-stage live HUD:** Single-page Iron Man red-and-gold interface (`static/index.html`, `styles.css`, `app.js`) with an animated Arc Reactor scanner, per-step latency badges, `skipped`/`blocked` states, SSE streaming, single-row metadata badges (`citations: X/Y verified`), drag-and-drop log loading, recent scan history, and copyable ticket replies.
+- **Manage Docs drawer:** List, upload (`.md`), delete (path-traversal protected), and reindex troubleshooting runbooks live without restarting the server.
+- **Security & guardrails:** Prompt-injection detection at triage, outbound secret/command sanitization, optional constant-time `X-API-Key` auth, per-IP sliding-window rate limiting, and strict CSP (`script-src 'self'`, `style-src 'self'`, `frame-ancestors 'none'`, `object-src 'none'`).
+- **Typed MCP SDK v2 server:** Exposes `diagnose_onboarding_blocker` via `from mcp.server.mcpserver import MCPServer` for IDE/agent clients such as Cline.
+
+## Quickstart
+
+### Prerequisites
+- Python **3.11+** and [uv](https://www.google.com/search?q=https%3A%2F%2Fdocs.astral.sh%2Fuv%2F)
+- A Google AI Studio API key (`GOOGLE_API_KEY`)
+- *(Optional)* Redis Cloud / Upstash (`REDIS_URL`) — not required locally
+- *(Optional)* Google Cloud Service Account JSON for Google Drive sync
+
+### 1. Clone & configure environment
+
+**Windows PowerShell 5.1:**
+```powershell
+git clone https://github.com/prathamesh-ranshur/onboarding-blocker-agent.git
+cd onboarding-blocker-agent
+Copy-Item .env.example .env
+```
+
+**macOS / Linux:**
 ```bash
-# 1. Navigate to the project folder
-cd D:\fde-lab\projects\onboarding-blocker-agent
-
-# 2. Install dependencies with uv (Python 3.11+)
-uv sync
-
-# 3. Copy environment template (leave GOOGLE_API_KEY blank for offline deterministic demo)
+git clone https://github.com/prathamesh-ranshur/onboarding-blocker-agent.git
+cd onboarding-blocker-agent
 cp .env.example .env
+```
 
-# 4. (Optional) Start Redis Stack (port 6379) + RedisInsight (port 8001)
-docker compose up -d
+Edit `.env` with your local values (never commit `.env`):
+```env
+GOOGLE_API_KEY=<YOUR_GOOGLE_API_KEY>
+GEMINI_FAST_MODEL=gemini-3.5-flash-lite
+GEMINI_PRO_MODEL=gemini-3.5-flash-lite
+ENABLE_CAG_CONTEXT_CACHE=false
 
-# 5. Run the test suite (works with or without Docker / API keys)
+# Vector store: auto (Redis when connected, else local persistent ChromaDB) | chroma | redis
+VECTOR_BACKEND=auto
+
+# Offline zero-cost defaults (no Docker or Redis required)
+SKIP_REDIS=true
+USE_REDIS_FALLBACK=true
+
+# Optional: enable live Redis Cloud / Upstash exact + semantic caching
+# SKIP_REDIS=false
+# REDIS_URL=redis://default:<YOUR_PASSWORD>@<HOST>:<PORT>
+
+# Optional: Google Drive runbook sync
+# GOOGLE_DRIVE_FOLDER_ID=<YOUR_FOLDER_ID>
+# GOOGLE_DRIVE_CREDENTIALS=gdrive-service-account.json
+# APP_BASE_URL=http://127.0.0.1:8090
+
+# Optional: API key auth & per-IP rate limiting
+# APP_API_KEY=<YOUR_APP_API_KEY>
+# RATE_LIMIT_RPM=30
+```
+
+### 2. Install & run locally
+
+```powershell
+uv sync
+uv run uvicorn app.main:app --port 8090
+```
+
+Open **`http://127.0.0.1:8090/`** for the HUD or **`http://127.0.0.1:8090/docs`** for Swagger UI.
+
+Verify backend health in PowerShell:
+```powershell
+Invoke-RestMethod http://127.0.0.1:8090/health | Select-Object status, redis_connected, rag_backend, indexed_chunks
+```
+
+## Google Drive Runbook Sync
+
+1. Enable the **Google Drive API** in Google Cloud Console and create a Service Account.
+2. Download its JSON key as `gdrive-service-account.json` in the project root (gitignored).
+3. Share your Drive runbooks folder (**Viewer** access) with the service account's `client_email`.
+4. Set `GOOGLE_DRIVE_FOLDER_ID` in `.env` and run with `uvicorn` active:
+
+```powershell
+uv run python scripts\sync_drive_docs.py
+```
+
+## API Endpoints
+
+| Method | Path | Purpose |
+| :--- | :--- | :--- |
+| `GET` | `/` | Single-page diagnostic HUD |
+| `GET` | `/health` | Health status, `redis_connected`, `rag_backend`, `indexed_chunks` |
+| `POST` | `/diagnose` | Full 6-stage synchronous diagnosis |
+| `POST` | `/diagnose/stream` | Real-time SSE streaming diagnosis |
+| `GET` | `/docs/list` | List indexed Markdown runbooks and section counts |
+| `POST` | `/docs/upload` | Upload and index a new `.md` runbook |
+| `DELETE` | `/docs/{filename}` | Safely delete a `.md` runbook (path-traversal protected) |
+| `POST` | `/docs/reindex` | Rebuild RAG index from `docs/*.md` |
+| `GET` | `/cache/stats` | Cache hit rate and entry count |
+
+## Testing & Linting
+
+Offline test mode requires no Docker, Redis, or live API keys:
+
+**Windows PowerShell 5.1:**
+```powershell
+$env:SKIP_REDIS="true"
 uv run pytest -v
+uv run ruff check app tests
 ```
 
-## Running the FastAPI Server
-
+**macOS / Linux:**
 ```bash
-uv run uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+SKIP_REDIS=true uv run pytest -v
+uv run ruff check app tests
 ```
 
-### Example `curl` Requests
+## Deployment
 
-**Health Check:**
+### Google Cloud Run
 ```bash
-curl -s http://localhost:8000/health | jq
+gcloud run deploy onboarding-blocker-agent \
+  --source . \
+  --region asia-south1 \
+  --allow-unauthenticated \
+  --set-env-vars "VECTOR_BACKEND=chroma,SKIP_REDIS=true,USE_REDIS_FALLBACK=true,GEMINI_FAST_MODEL=gemini-3.5-flash-lite,GEMINI_PRO_MODEL=gemini-3.5-flash-lite" \
+  --set-secrets "GOOGLE_API_KEY=GOOGLE_API_KEY:latest"
+```
+*(Add `REDIS_URL` as a secret and set `SKIP_REDIS=false` to enable persistent caching across Cloud Run instances.)*
+
+### Render
+1. Connect this GitHub repository as a **Web Service** (Docker runtime).
+2. Set environment variables: `GOOGLE_API_KEY`, `GEMINI_FAST_MODEL`, `GEMINI_PRO_MODEL`, `VECTOR_BACKEND=chroma`, `SKIP_REDIS=true`, `USE_REDIS_FALLBACK=true` (and optional `APP_API_KEY`, `REDIS_URL`).
+3. Set the Health Check Path to **`/health`** and deploy.
+
+## Project Structure
+
+```text
+onboarding-blocker-agent/
+├── app/
+│   ├── main.py          # FastAPI app, REST/SSE routes, static mounting
+│   ├── agents.py        # Triage guardrail, specialist, citation verifier
+│   ├── graph.py         # LangGraph StateGraph orchestration
+│   ├── cache_rag.py     # ChromaDB / Redis Vector Store + TTL cache
+│   ├── redactor.py      # Deterministic zero-LLM regex PII/secret scrubber
+│   ├── security.py      # Guardrails, rate limiter, strict CSP middleware
+│   ├── mcp_server.py    # Typed MCP Python SDK v2 server
+│   ├── schemas.py       # Pydantic request/response models
+│   └── config.py        # Environment settings
+├── docs/                # Indexed troubleshooting runbooks (6 .md files)
+│   ├── sso_setup.md
+│   ├── webhooks.md
+│   ├── api_auth.md
+│   ├── cors_and_networking.md
+│   ├── rate_limits_and_quotas.md
+│   └── tls_certificates_and_dns.md
+├── scripts/
+│   └── sync_drive_docs.py
+├── static/
+│   ├── index.html       # HUD markup (zero inline scripts/styles)
+│   ├── styles.css       # Red-and-gold HUD + Arc Reactor animation
+│   └── app.js           # Stepper, SSE stream, Manage Docs drawer, history
+└── tests/
+    ├── test_api.py
+    ├── test_evals.py
+    ├── test_mcp.py
+    ├── test_redactor.py
+    └── test_security.py
 ```
 
-**Diagnose a Customer Onboarding Log (with raw secrets safely scrubbed):**
-```bash
-curl -s -X POST http://localhost:8000/diagnose \
-  -H "Content-Type: application/json" \
-  -d '{
-    "customer_id": "acme-fintech-042",
-    "environment": "production",
-    "raw_log": "2026-12-26T10:12:00Z ERROR ERR_SAML_ACS_MISMATCH user=admin@fintech.io Authorization: Bearer acme_live_998877665544332211 Destination https://auth.acmecloud.io/v1/sso/acs/ did not match SP ACS URL"
-  }' | jq
-```
+## Security Notes
 
-**Reindex Setup Guides (`docs/*.md`) & Refresh Gemini CAG Cache:**
-```bash
-curl -s -X POST http://localhost:8000/docs/reindex | jq
-```
-
-**Cache & CAG Telemetry:**
-```bash
-curl -s http://localhost:8000/cache/stats | jq
-```
-
-## Running the MCP Server (SDK v2)
-
-```bash
-# Stdio transport (for IDE / Claude / Gemini MCP clients)
-uv run python -m app.mcp_server --transport stdio
-
-# Streamable HTTP transport
-uv run python -m app.mcp_server --transport streamable-http
-```
-
-### Example MCP Client Configuration
-
-```json
-{
-  "mcpServers": {
-    "onboarding-blocker-agent": {
-      "command": "uv",
-      "args": [
-        "--directory",
-        "D:/fde-lab/projects/onboarding-blocker-agent",
-        "run",
-        "python",
-        "-m",
-        "app.mcp_server"
-      ]
-    }
-  }
-}
-```
+- Keep `.env`, `gdrive-service-account.json`, `.checkpoints/`, and local ChromaDB persistence directories in `.gitignore`.
+- If you enable `APP_API_KEY`, pass it via the `X-API-Key` header on `/diagnose`, `/docs/upload`, and `/docs/reindex`.
+- `DELETE /docs/{filename}` and `sync_drive_docs.py` enforce strict `.md` extensions and resolved parent-directory checks to block path traversal.
+- CSP drops `'unsafe-inline'` by serving all CSS and JS from `/static/styles.css` and `/static/app.js`.
