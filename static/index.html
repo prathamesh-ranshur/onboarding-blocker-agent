@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>B2B Onboarding Blocker Agent // Stark Edition</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+</head>
+
+<body>
+    <header>
+        <div class="brand">
+            <div class="arc-wrap" aria-hidden="true">
+                <svg viewBox="0 0 100 100" width="44" height="44">
+                    <defs>
+                        <radialGradient id="arcGlow" cx="50%" cy="50%" r="50%">
+                            <stop offset="0%" stop-color="#e0f2fe" />
+                            <stop offset="55%" stop-color="#67e8f9" />
+                            <stop offset="100%" stop-color="#0284c7" stop-opacity="0" />
+                        </radialGradient>
+                    </defs>
+                    <circle cx="50" cy="50" r="46" fill="none" stroke="#f5c542" stroke-width="3"
+                        stroke-opacity="0.85" />
+                    <g class="arc-ring">
+                        <circle cx="50" cy="50" r="37" fill="none" stroke="#ef4444" stroke-width="3"
+                            stroke-dasharray="14 9" />
+                        <circle cx="50" cy="50" r="29" fill="none" stroke="#fde047" stroke-width="2"
+                            stroke-dasharray="7 11" />
+                    </g>
+                    <circle class="arc-core" cx="50" cy="50" r="22" fill="url(#arcGlow)" />
+                    <circle class="arc-core" cx="50" cy="50" r="11" fill="#e0f2fe" stroke="#67e8f9" stroke-width="3" />
+                </svg>
+            </div>
+            <div>
+                <h1>Onboarding Blocker Agent</h1>
+                <span>Zero-trust redaction · Hybrid RAG + Cache · Verified citations</span>
+            </div>
+        </div>
+        <div class="status-bar">
+            <span id="pill-llm" class="pill">llm: loading...</span>
+            <span id="pill-rag" class="pill">rag: ...</span>
+            <span id="pill-cag" class="pill">cag: ...</span>
+            <span id="pill-chunks" class="pill">chunks: -</span>
+            <button id="btn-reindex" type="button">Reindex Docs</button>
+            <button id="manageDocsBtn" type="button">Manage Docs</button>
+            <a href="/docs" target="_blank" class="docs-link"><button type="button">API Docs</button></a>
+        </div>
+    </header>
+
+    <main>
+        <section class="card">
+            <h2>Customer Setup Log</h2>
+
+            <div class="samples">
+                <button type="button" data-sample="sso">SSO ACS Mismatch</button>
+                <button type="button" data-sample="webhooks">Webhook HMAC</button>
+                <button type="button" data-sample="api_auth">API Scope 403</button>
+                <button type="button" data-sample="cors_networking">CORS Blocked</button>
+                <button type="button" data-sample="rate_limit">Rate Limit 429</button>
+                <button type="button" data-sample="tls_chain">TLS Chain Error</button>
+            </div>
+
+            <div class="form-grid">
+                <div class="field field-compact">
+                    <label for="customer-id">Customer ID</label>
+                    <input id="customer-id" type="text" value="acme-fintech-042" placeholder="tenant-id" />
+                </div>
+                <div class="field field-compact">
+                    <label for="environment">Environment</label>
+                    <select id="environment">
+                        <option value="production" selected>production</option>
+                        <option value="staging">staging</option>
+                        <option value="sandbox">sandbox</option>
+                    </select>
+                </div>
+            </div>
+
+            <div class="field">
+                <label for="hint">Subsystem Hint (optional)</label>
+                <select id="hint">
+                    <option value="">Auto-detect via triage agent</option>
+                    <option value="sso">SSO (SAML 2.0 / OIDC)</option>
+                    <option value="webhooks">Webhooks & HMAC</option>
+                    <option value="api_auth">API Auth & Scopes</option>
+                    <option value="cors_networking">CORS, TLS & Networking</option>
+                </select>
+            </div>
+
+            <div class="field">
+                <div class="log-label-row">
+                    <label for="raw-log">Raw Setup Log (drag &amp; drop .log/.txt)</label>
+                    <label for="log-file-input" class="browse-file-label">Load Log File</label>
+                    <input id="log-file-input" type="file" accept=".log,.txt,.json" class="hidden-input" />
+                </div>
+                <textarea id="raw-log" placeholder="Paste customer error log, headers, or stack trace..."></textarea>
+            </div>
+
+            <div class="actions">
+                <span class="hint">Press Ctrl+Enter to deploy scan</span>
+                <button id="btn-diagnose" class="primary" type="button">Diagnose Blocker</button>
+            </div>
+
+            <div id="error-banner" class="error-banner"></div>
+        </section>
+
+        <section class="card" id="result-card">
+            <div class="empty" id="empty-state">
+                <svg class="empty-reactor" viewBox="0 0 100 100" aria-hidden="true">
+                    <circle cx="50" cy="50" r="44" fill="none" stroke="#f5c542" stroke-width="2"
+                        stroke-dasharray="10 6" />
+                    <circle cx="50" cy="50" r="30" fill="none" stroke="#ef4444" stroke-width="2" />
+                    <circle cx="50" cy="50" r="14" fill="rgba(103,232,249,0.22)" stroke="#67e8f9" stroke-width="3" />
+                </svg>
+                <strong>Diagnostics Standing By</strong>
+                <span class="empty-desc">Select a sample blocker log on the left or paste a raw customer setup
+                    error to inspect secret redaction, root cause, remediation steps, and verified doc citations.</span>
+            </div>
+
+            <div class="scanning-state" id="scanning-state">
+                <svg class="scan-reactor" viewBox="0 0 100 100" aria-hidden="true">
+                    <defs>
+                        <radialGradient id="scanGlow" cx="50%" cy="50%" r="50%">
+                            <stop offset="0%" stop-color="#f0f9ff" />
+                            <stop offset="50%" stop-color="#67e8f9" />
+                            <stop offset="100%" stop-color="#0284c7" stop-opacity="0" />
+                        </radialGradient>
+                    </defs>
+                    <g class="scan-ring-outer">
+                        <circle cx="50" cy="50" r="45" fill="none" stroke="#f5c542" stroke-width="3" stroke-dasharray="16 8" />
+                        <circle cx="50" cy="50" r="38" fill="none" stroke="#ef4444" stroke-width="3" stroke-dasharray="10 10" />
+                    </g>
+                    <g class="scan-ring-inner">
+                        <circle cx="50" cy="50" r="29" fill="none" stroke="#67e8f9" stroke-width="2.5" stroke-dasharray="12 6" />
+                    </g>
+                    <circle class="scan-core" cx="50" cy="50" r="22" fill="url(#scanGlow)" />
+                    <circle class="scan-core" cx="50" cy="50" r="10" fill="#e0f2fe" stroke="#67e8f9" stroke-width="3" />
+                </svg>
+                <div class="scan-title">Arc Reactor Online // Scanning</div>
+                <div class="scan-sub" id="scan-stage">Redacting secrets &amp; PII...</div>
+            </div>
+
+            <div id="result-content">
+                <h2>
+                    <span>Diagnosis Report</span>
+                    <div class="result-actions">
+                        <div class="report-id-group">
+                            <span id="meta-request"></span>
+                            <span id="metaModel" class="meta-model-subtle"></span>
+                        </div>
+                        <button id="btn-copy-reply" type="button">Copy Ticket Reply</button>
+                        <button id="btn-export-json" type="button">Export JSON</button>
+                    </div>
+                </h2>
+
+                <div class="pipeline" id="pipeline-stepper">
+                    <span class="step-node" data-node="redact">1. Redact</span>
+                    <span class="step-arrow">▸</span>
+                    <span class="step-node" data-node="cache">2. Cache</span>
+                    <span class="step-arrow">▸</span>
+                    <span class="step-node" data-node="triage">3. Triage</span>
+                    <span class="step-arrow">▸</span>
+                    <span class="step-node" data-node="rag">4. RAG</span>
+                    <span class="step-arrow">▸</span>
+                    <span class="step-node" data-node="specialist">5. Specialist</span>
+                    <span class="step-arrow">▸</span>
+                    <span class="step-node" data-node="verify">6. Verify</span>
+                </div>
+
+                <div id="metaBadges" class="meta-badges-row">
+                    <span id="badgeCategory" class="meta-pill">category: —</span>
+                    <span id="badgeSeverity" class="meta-pill">severity: —</span>
+                    <span id="badgeCache" class="meta-pill">cache: —</span>
+                    <span id="badgeCitations" class="meta-pill">citations: —</span>
+                    <span id="badgeLatency" class="meta-pill">latency: —</span>
+                </div>
+
+                <div class="section">
+                    <div class="section-title">
+                        <span>Redacted Log Preview</span>
+                        <span id="redact-count"></span>
+                    </div>
+                    <div class="code-box" id="redacted-preview"></div>
+                </div>
+
+                <div class="section">
+                    <div class="section-title"><span>Root Cause</span></div>
+                    <div id="root-cause"></div>
+                </div>
+
+                <div class="section">
+                    <div class="section-title"><span>Remediation Steps</span></div>
+                    <ol class="steps" id="remediation-steps"></ol>
+                </div>
+
+                <div class="section" id="verify-cmd-section">
+                    <div class="section-title">
+                        <span>Verification Command</span>
+                        <button id="btn-copy-cmd" type="button">Copy</button>
+                    </div>
+                    <div class="code-box" id="verification-command"></div>
+                </div>
+
+                <div class="section">
+                    <div class="section-title">
+                        <span>Citations</span>
+                        <span id="citations-status"></span>
+                    </div>
+                    <div id="citations-list"></div>
+                </div>
+            </div>
+        </section>
+    </main>
+
+    <section class="stats-strip" id="stats-strip">
+        <div class="stat">
+            <div class="stat-label">Exact Hits</div>
+            <div class="stat-val" id="st-exact">-</div>
+        </div>
+        <div class="stat">
+            <div class="stat-label">Semantic Hits</div>
+            <div class="stat-val" id="st-semantic">-</div>
+        </div>
+        <div class="stat">
+            <div class="stat-label">Cache Misses</div>
+            <div class="stat-val" id="st-misses">-</div>
+        </div>
+        <div class="stat">
+            <div class="stat-label">Hit Rate</div>
+            <div class="stat-val" id="st-rate">-</div>
+        </div>
+        <div class="stat">
+            <div class="stat-label">Cached Entries</div>
+            <div class="stat-val" id="st-entries">-</div>
+        </div>
+    </section>
+
+    <section class="history-card" id="history-section">
+        <div class="card">
+            <h2>
+                <span>Recent Scans (Last 10)</span>
+                <button id="btn-clear-history" type="button">Clear History</button>
+            </h2>
+            <div class="history-list" id="history-list"></div>
+        </div>
+    </section>
+
+    <div id="docsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="docsModalTitle">
+        <div class="modal-card">
+            <div class="modal-header">
+                <h3 id="docsModalTitle">KNOWLEDGE BASE DOCS</h3>
+                <button id="closeDocsModal" type="button" class="btn-ghost">Close</button>
+            </div>
+            <div class="modal-actions">
+                <label class="btn-gold" for="docUploadInput">+ Upload .md</label>
+                <input id="docUploadInput" type="file" accept=".md" hidden />
+                <button id="modalReindexBtn" type="button" class="btn-ghost">Reindex All</button>
+            </div>
+            <div id="docsList" class="docs-list"></div>
+        </div>
+    </div>
+
+    <script src="/static/app.js" defer></script>
+</body>
+
+</html>

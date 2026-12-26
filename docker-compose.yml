@@ -1,0 +1,20 @@
+services:
+  redis-stack:
+    image: redis/redis-stack:latest
+    container_name: onboarding-blocker-redis
+    ports:
+      - "6379:6379"   # Redis server (RediSearch + RedisJSON)
+      - "8001:8001"   # RedisInsight Web UI
+    environment:
+      REDIS_ARGS: "--appendonly yes --maxmemory 1gb --maxmemory-policy allkeys-lru"
+    volumes:
+      - redis_stack_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+volumes:
+  redis_stack_data:
