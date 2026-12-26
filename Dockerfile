@@ -17,4 +17,4 @@ ENV VECTOR_BACKEND=chroma
 ENV CHROMA_PERSIST_DIR=/tmp/.chroma
 EXPOSE 8000
 
-CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]
+CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]
