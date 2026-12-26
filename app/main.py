@@ -75,7 +75,7 @@ def create_app() -> FastAPI:
             app_name=cfg.app_name,
             version=cfg.app_version,
             redis_connected=manager.redis_connected,
-            rag_backend="redis" if manager.redis_connected else "memory_fallback",
+            rag_backend=manager.backend,  # type: ignore[arg-type]
             cag_status=manager.cag_status,  # type: ignore[arg-type]
             llm_mode="gemini_live" if cfg.llm_enabled else "offline_deterministic",
             indexed_chunks=len(manager.chunks),
@@ -107,7 +107,7 @@ def create_app() -> FastAPI:
             status="reindexed",
             files_loaded=files,
             chunks_indexed=count,
-            rag_backend="redis" if manager.redis_connected else "memory_fallback",
+            rag_backend=manager.backend,  # type: ignore[arg-type]
             cag_refreshed=cag_refreshed,
         )
 
@@ -150,7 +150,7 @@ def create_app() -> FastAPI:
             status="reindexed",
             files_loaded=files,
             chunks_indexed=count,
-            rag_backend="redis" if manager.redis_connected else "memory_fallback",
+            rag_backend=manager.backend,  # type: ignore[arg-type]
             cag_refreshed=cag_refreshed,
         )
 

@@ -4,6 +4,7 @@
 gdrive-service-account.json
 *-service-account.json
 .checkpoints/
+.chroma/
 static/*.bak
 .venv/
 __pycache__/

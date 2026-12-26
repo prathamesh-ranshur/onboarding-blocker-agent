@@ -19,6 +19,7 @@ dependencies = [
     "mcp>=2.0.0,<3.0.0",
     "google-api-python-client>=2.204.1",
     "google-auth>=2.63.7",
+    "chromadb>=1.0.0",
 ]
 
 [dependency-groups]

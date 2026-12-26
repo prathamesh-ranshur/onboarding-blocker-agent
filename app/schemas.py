@@ -132,7 +132,7 @@ class HealthResponse(BaseModel):
     app_name: str
     version: str
     redis_connected: bool
-    rag_backend: Literal["redis", "memory_fallback"]
+    rag_backend: Literal["redis", "chroma", "memory_fallback"]
     cag_status: Literal["active", "fallback_inline", "disabled"]
     llm_mode: Literal["gemini_live", "offline_deterministic"]
     indexed_chunks: int
@@ -146,14 +146,14 @@ class ReindexResponse(BaseModel):
     status: Literal["reindexed"]
     files_loaded: list[str]
     chunks_indexed: int
-    rag_backend: Literal["redis", "memory_fallback"]
+    rag_backend: Literal["redis", "chroma", "memory_fallback"]
     cag_refreshed: bool
 
 
 class CacheStatsResponse(BaseModel):
     """Result of GET /cache/stats."""
 
-    backend: Literal["redis", "memory_fallback"]
+    backend: Literal["redis", "chroma", "memory_fallback"]
     redis_connected: bool
     cag_status: Literal["active", "fallback_inline", "disabled"]
     cag_cache_name: str | None = None

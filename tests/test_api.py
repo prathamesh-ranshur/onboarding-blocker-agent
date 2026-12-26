@@ -23,7 +23,7 @@ def test_health_endpoint(client: TestClient) -> None:
     body = resp.json()
     assert body["status"] == "ok"
     assert body["indexed_chunks"] > 0
-    assert body["rag_backend"] in ("redis", "memory_fallback")
+    assert body["rag_backend"] in ("redis", "chroma", "memory_fallback")
 
 
 def test_diagnose_strict_422_on_missing_or_invalid_fields(client: TestClient) -> None:

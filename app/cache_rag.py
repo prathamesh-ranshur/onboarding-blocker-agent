@@ -7,6 +7,7 @@ and a Python TTL exact/semantic cache whenever Redis is unreachable and
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import re
@@ -263,6 +264,8 @@ class HybridRAGCacheManager:
         self._redis_vector_store: Any = None
         self._redis_exact_cache: Any = None
         self._redis_semantic_cache: Any = None
+        self._chroma_client: Any = None
+        self._chroma_collection: Any = None
 
         self._memory_retriever = InMemoryHybridRetriever()
         self._memory_cache = InMemoryTTLCache(
@@ -472,12 +475,93 @@ class HybridRAGCacheManager:
             self.cag_cache_name = None
             return False
 
+    def _hash_embed(self, text: str, dims: int = 256) -> list[float]:
+        """Deterministic, zero-download L2-normalized token+bigram hash embedding."""
+        vec = [0.0] * dims
+        tokens = _tokenize(text)
+        if not tokens:
+            return vec
+        features = list(tokens) + [f"{tokens[i]}_{tokens[i + 1]}" for i in range(len(tokens) - 1)]
+        for feat in features:
+            digest = hashlib.blake2b(feat.encode("utf-8"), digest_size=8).digest()
+            idx = int.from_bytes(digest[:4], "little") % dims
+            sign = 1.0 if (digest[4] & 1) == 0 else -1.0
+            vec[idx] += sign
+        norm = math.sqrt(sum(v * v for v in vec))
+        if norm > 0.0:
+            vec = [v / norm for v in vec]
+        return vec
+
+    def _should_use_chroma(self) -> bool:
+        mode = self.settings.vector_backend
+        return mode == "chroma" or (mode == "auto" and not self.redis_connected)
+
+    def _sync_chroma_index(self) -> None:
+        """Rebuild the persistent local ChromaDB collection cleanly from current chunks."""
+        self._chroma_collection = None
+        if not self._should_use_chroma():
+            return
+        try:
+            import chromadb
+
+            persist_path = Path(self.settings.chroma_persist_dir)
+            persist_path.mkdir(parents=True, exist_ok=True)
+            if self._chroma_client is None:
+                self._chroma_client = chromadb.PersistentClient(path=str(persist_path))
+
+            collection_name = "onboarding_docs"
+            try:
+                self._chroma_client.delete_collection(name=collection_name)
+            except Exception as exc:
+                logger.debug("Chroma collection %r did not exist before rebuild: %s", collection_name, exc)
+
+            collection = self._chroma_client.get_or_create_collection(
+                name=collection_name,
+                metadata={"hnsw:space": "cosine"},
+            )
+            if self.chunks:
+                ids = [c.chunk_id for c in self.chunks]
+                documents = [c.content for c in self.chunks]
+                metadatas = [
+                    {
+                        "chunk_id": c.chunk_id,
+                        "source_file": c.source_file,
+                        "section": c.section,
+                    }
+                    for c in self.chunks
+                ]
+                embeddings = [
+                    self._hash_embed(f"{c.source_file} {c.section} {c.content}")
+                    for c in self.chunks
+                ]
+                collection.add(
+                    ids=ids,
+                    documents=documents,
+                    metadatas=metadatas,
+                    embeddings=embeddings,
+                )
+
+            self._chroma_collection = collection
+            if not self.redis_connected:
+                self.backend = "chroma"
+            logger.info(
+                "Indexed %d chunks into persistent ChromaDB at %s",
+                len(self.chunks),
+                persist_path,
+            )
+        except Exception as exc:
+            logger.warning("ChromaDB unavailable (%s); falling back to memory hybrid RAG.", exc)
+            self._chroma_collection = None
+            if not self.redis_connected:
+                self.backend = "memory_fallback"
+
     def reindex_docs(self) -> tuple[list[str], int, bool]:
         """Reload all Markdown docs, rebuild indices, clear stale caches, and refresh CAG."""
         self.chunks = self._load_and_chunk_docs()
         self._memory_retriever.index(self.chunks)
         self._memory_cache.clear()
         self._init_redis_rag_and_caches()
+        self._sync_chroma_index()
         cag_refreshed = self._refresh_gemini_cag_cache()
         self.last_reindexed_at = datetime.now(UTC).isoformat()
         return sorted(self.raw_docs.keys()), len(self.chunks), cag_refreshed
@@ -488,7 +572,7 @@ class HybridRAGCacheManager:
         category: BlockerCategory | None = None,
         top_k: int | None = None,
     ) -> list[RetrievedChunk]:
-        """Retrieve grounded documentation chunks via RedisVectorStore or hybrid fallback."""
+        """Retrieve grounded documentation chunks via Redis, ChromaDB, or hybrid fallback."""
         k = top_k or self.settings.rag_top_k
         if self._redis_vector_store is not None:
             try:
@@ -505,7 +589,47 @@ class HybridRAGCacheManager:
                     for doc, distance in docs_and_scores
                 ]
             except Exception as exc:
-                logger.warning("Redis vector retrieval failed (%s); falling back to hybrid.", exc)
+                logger.warning("Redis vector retrieval failed (%s); falling back.", exc)
+
+        if self._chroma_collection is not None and self.chunks:
+            try:
+                n_candidates = min(len(self.chunks), max(k * 3, 12))
+                q_tokens = _tokenize(query)
+                res = self._chroma_collection.query(
+                    query_embeddings=[self._hash_embed(query)],
+                    n_results=n_candidates,
+                    include=["documents", "metadatas", "distances"],
+                )
+                docs = (res.get("documents") or [[]])[0]
+                metas = (res.get("metadatas") or [[]])[0]
+                dists = (res.get("distances") or [[]])[0]
+                preferred_files = CATEGORY_FILE_MAP.get(category or "")
+
+                ranked: list[RetrievedChunk] = []
+                for doc, meta, dist in zip(docs, metas, dists, strict=False):
+                    src = str(meta.get("source_file", "unknown"))
+                    sec = str(meta.get("section", "Overview"))
+                    score = max(0.0, 1.0 - float(dist))
+                    if preferred_files and src in preferred_files:
+                        score *= 1.35
+                    doc_tokens = set(_tokenize(f"{src} {sec} {doc}"))
+                    for tok in q_tokens:
+                        if tok.startswith("err_") and tok in doc_tokens:
+                            score *= 2.0
+                    ranked.append(
+                        RetrievedChunk(
+                            chunk_id=str(meta.get("chunk_id", "unknown")),
+                            source_file=src,
+                            section=sec,
+                            content=doc,
+                            score=round(score, 5),
+                            retrieval_mode="chroma_persistent",
+                        )
+                    )
+                ranked.sort(key=lambda c: c.score, reverse=True)
+                return ranked[:k]
+            except Exception as exc:
+                logger.warning("ChromaDB retrieval failed (%s); falling back to memory hybrid.", exc)
 
         return self._memory_retriever.search(query=query, top_k=k, category=category)
 
@@ -554,7 +678,7 @@ class HybridRAGCacheManager:
         total = self.exact_hits + self.semantic_hits + self.misses
         hit_rate = round((self.exact_hits + self.semantic_hits) / total, 4) if total else 0.0
         return CacheStatsResponse(
-            backend="redis" if self.redis_connected else "memory_fallback",
+            backend=self.backend,  # type: ignore[arg-type]
             redis_connected=self.redis_connected,
             cag_status=self.cag_status,  # type: ignore[arg-type]
             cag_cache_name=self.cag_cache_name,

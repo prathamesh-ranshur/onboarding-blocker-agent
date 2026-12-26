@@ -51,6 +51,8 @@ class Settings(BaseSettings):
     redis_url: str = Field(default="redis://localhost:6379/0")
     skip_redis: bool = Field(default=False)
     use_redis_fallback: bool = Field(default=True)
+    vector_backend: Literal["auto", "redis", "chroma", "memory"] = Field(default="auto")
+    chroma_persist_dir: str = Field(default=".chroma")
     semantic_cache_threshold: float = Field(default=0.88, ge=0.5, le=1.0)
     cache_ttl_seconds: int = Field(default=1800, ge=60, le=86400)
     rag_top_k: int = Field(default=4, ge=1, le=10)
@@ -92,4 +94,6 @@ def get_settings() -> Settings:
         redis_url=os.getenv("REDIS_URL", "redis://localhost:6379/0"),
         skip_redis=os.getenv("SKIP_REDIS", "false").lower() == "true",
         use_redis_fallback=os.getenv("USE_REDIS_FALLBACK", "true").lower() == "true",
+        vector_backend=os.getenv("VECTOR_BACKEND", "auto"),  # type: ignore[arg-type]
+        chroma_persist_dir=os.getenv("CHROMA_PERSIST_DIR", ".chroma"),
     )
