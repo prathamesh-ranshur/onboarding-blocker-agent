@@ -173,10 +173,9 @@ class AgentGraphState(TypedDict, total=False):
     thread_id: str
     customer_id: str
     environment: EnvironmentName
-    raw_log: str
     integration_hint: BlockerCategory | None
 
-    # Redaction outputs
+    # Redaction outputs (the raw log is deliberately absent: state is persisted to disk)
     redacted_log: str
     redaction_count: int
     redaction_sha256: str

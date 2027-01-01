@@ -6,6 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.cache_rag import reset_rag_cache_manager
+from app.config import get_settings
 from app.main import create_app
 
 
@@ -95,8 +96,14 @@ def test_diagnose_redacts_secrets_verifies_citations_and_hits_cache(client: Test
     assert stats.json()["exact_hits"] >= 1
 
 
-def test_docs_reindex_endpoint(client: TestClient) -> None:
-    resp = client.post("/docs/reindex")
+def test_docs_reindex_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ADMIN_API_KEY", "admin-key")
+    get_settings.cache_clear()
+    try:
+        client = TestClient(create_app())
+    finally:
+        get_settings.cache_clear()
+    resp = client.post("/docs/reindex", headers={"X-API-Key": "admin-key"})
     assert resp.status_code == 200
     body = resp.json()
     assert body["status"] == "reindexed"

@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
-import hmac
 import re
 import time
 from collections import defaultdict, deque
 from dataclasses import dataclass
 
 from fastapi import Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from starlette.middleware.base import BaseHTTPMiddleware
 
+from app.auth import SESSION_COOKIE, AccessPolicy
 from app.redactor import redact_text
 
 # ---------------------------------------------------------------------------
@@ -133,69 +133,102 @@ class SlidingWindowRateLimiter:
 
 
 # ---------------------------------------------------------------------------
-# 4. FastAPI Security Headers + Optional API Key + Rate Limit Middleware
+# 4. FastAPI Security Headers + Role Checks + Rate Limit Middleware
 # ---------------------------------------------------------------------------
-_PROTECTED_PREFIXES = ("/diagnose", "/docs/upload", "/docs/reindex")
+def _rate_limit_group(method: str, path: str) -> str | None:
+    """Bucket for expensive or sensitive requests; None when unlimited."""
+    if path.startswith("/diagnose"):
+        return "diagnose"
+    if path.startswith("/auth/login"):
+        return "login"
+    if path.startswith("/docs") and method not in ("GET", "HEAD", "OPTIONS"):
+        return "docs-admin"
+    return None
 
 
 class SecurityMiddleware(BaseHTTPMiddleware):
-    """Applies security headers, optional X-API-Key auth, and rate limiting."""
+    """Applies security headers, role checks, and rate limiting."""
 
     def __init__(
         self,
         app,
-        api_key: str | None = None,
+        policy: AccessPolicy,
         rate_limit_rpm: int = 30,
     ) -> None:
         super().__init__(app)
-        self.api_key = (api_key or "").strip() or None
+        self.policy = policy
         self.limiter = SlidingWindowRateLimiter(max_requests=rate_limit_rpm, window_seconds=60)
 
     async def dispatch(self, request: Request, call_next):
-        path = request.url.path
-        is_protected = path.startswith(_PROTECTED_PREFIXES) or (
-            request.method == "DELETE" and path.startswith("/docs/")
-        )
-
-        if is_protected:
-            # Optional API-key auth (constant-time comparison)
-            if self.api_key is not None:
-                provided = request.headers.get("X-API-Key", "")
-                if not hmac.compare_digest(provided, self.api_key):
-                    return JSONResponse(
-                        status_code=401,
-                        content={"detail": "Invalid or missing X-API-Key header."},
-                    )
-
-            # Per-IP sliding-window rate limit
-            client_ip = request.client.host if request.client else "unknown"
-            allowed, retry_after = self.limiter.allow(f"{client_ip}:{path}")
-            if not allowed:
-                return JSONResponse(
-                    status_code=429,
-                    headers={"Retry-After": str(retry_after)},
-                    content={"detail": "Rate limit exceeded. Please retry shortly."},
-                )
-
-        response = await call_next(request)
-
-        # Standard hardened security headers
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
-        response.headers["Referrer-Policy"] = "no-referrer"
-        response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
-        response.headers["Content-Security-Policy"] = (
-            "default-src 'self'; "
-            "script-src 'self'; "
-            "style-src 'self'; "
-            "img-src 'self' data:; "
-            "connect-src 'self'; "
-            "font-src 'self' data:; "
-            "object-src 'none'; "
-            "base-uri 'self'; "
-            "frame-ancestors 'none'"
-        )
-        if path.startswith(("/diagnose", "/health", "/cache", "/docs/")):
-            response.headers["Cache-Control"] = "no-store"
-
+        # Use the routed path: request.url is rebuilt from the client-supplied Host header.
+        path = request.scope["path"]
+        denied = self._check_rate_limit(request, path) or self._check_role(request, path)
+        response = denied if denied is not None else await call_next(request)
+        _apply_security_headers(response, path)
         return response
+
+    def _check_rate_limit(self, request: Request, path: str) -> JSONResponse | None:
+        group = _rate_limit_group(request.method, path)
+        if group is None:
+            return None
+        return self._consume(request, group)
+
+    def _consume(self, request: Request, group: str) -> JSONResponse | None:
+        client_ip = request.client.host if request.client else "unknown"
+        allowed, retry_after = self.limiter.allow(f"{client_ip}:{group}")
+        if allowed:
+            return None
+        return JSONResponse(
+            status_code=429,
+            headers={"Retry-After": str(retry_after)},
+            content={"detail": "Rate limit exceeded. Please retry shortly."},
+        )
+
+    def _check_role(self, request: Request, path: str) -> JSONResponse | None:
+        required = self.policy.required_role(request.method, path)
+        if required is None:
+            return None
+        if required == "admin" and self.policy.admin_key is None:
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "Runbook changes are disabled. Set ADMIN_API_KEY to enable them."},
+            )
+
+        header_key = request.headers.get("X-API-Key")
+        if header_key is not None:
+            role = self.policy.role_for_key(header_key)
+        else:
+            role = self.policy.role_for_session(request.cookies.get(SESSION_COOKIE, ""))
+
+        if role is None:
+            # Wrong keys spend the login allowance, so no route allows unlimited guessing.
+            if header_key is not None and (limited := self._consume(request, "login")):
+                return limited
+            return JSONResponse(
+                status_code=401,
+                content={"detail": "Sign in, or send a valid X-API-Key header."},
+            )
+        if required == "admin" and role != "admin":
+            return JSONResponse(status_code=403, content={"detail": "Admin role required."})
+        return None
+
+
+def _apply_security_headers(response: Response, path: str) -> None:
+    # Standard hardened security headers
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; "
+        "script-src 'self'; "
+        "style-src 'self'; "
+        "img-src 'self' data:; "
+        "connect-src 'self'; "
+        "font-src 'self' data:; "
+        "object-src 'none'; "
+        "base-uri 'self'; "
+        "frame-ancestors 'none'"
+    )
+    if path.startswith(("/diagnose", "/health", "/cache", "/docs/", "/auth/")):
+        response.headers["Cache-Control"] = "no-store"

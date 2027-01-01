@@ -93,8 +93,8 @@ def sync_markdown_docs() -> list[str]:
 def trigger_reindex() -> dict[str, Any] | None:
     """Trigger POST /docs/reindex on the running API server (warns cleanly if offline)."""
     base_url = os.getenv("APP_BASE_URL", "http://127.0.0.1:8090").rstrip("/")
-    app_api_key = os.getenv("APP_API_KEY", "").strip()
-    headers = {"X-API-Key": app_api_key} if app_api_key else {}
+    admin_api_key = os.getenv("ADMIN_API_KEY", "").strip()
+    headers = {"X-API-Key": admin_api_key} if admin_api_key else {}
 
     started = time.perf_counter()
     try:

@@ -136,8 +136,10 @@ def test_golden_onboarding_blocker_eval(case: GoldenEvalCase) -> None:
 
 def test_citation_verifier_ignores_stripped_backticks() -> None:
     from app.agents import citation_verifier_node
+    from app.cache_rag import get_rag_cache_manager
 
     reset_rag_cache_manager()
+    chunks = get_rag_cache_manager().retrieve("ERR_WEBHOOK_SIG_INVALID")
     result = citation_verifier_node(
         {
             "citations": [
@@ -151,6 +153,9 @@ def test_citation_verifier_ignores_stripped_backticks() -> None:
                     ),
                 }
             ],
+            "retrieved_chunks": [c.model_dump() for c in chunks],
+            "root_cause": "The receiver re-serializes the JSON before computing the HMAC digest.",
+            "remediation_steps": ["Compute the HMAC over the raw request body bytes."],
             "retry_count": 0,
             "escalate_to_human": False,
         }

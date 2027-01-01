@@ -38,7 +38,7 @@ flowchart LR
 - **Google Drive runbook sync:** `scripts/sync_drive_docs.py` pulls `.md` runbooks from a shared Google Drive folder into `docs/` (with path-traversal checks) and triggers `POST /docs/reindex`.
 - **6-stage live HUD:** Single-page Iron Man red-and-gold interface (`static/index.html`, `styles.css`, `app.js`) with an animated Arc Reactor scanner, per-step latency badges, `skipped`/`blocked` states, SSE streaming, single-row metadata badges (`citations: X/Y verified`), drag-and-drop log loading, recent scan history, and copyable ticket replies.
 - **Manage Docs drawer:** List, upload (`.md`), delete (path-traversal protected), and reindex troubleshooting runbooks live without restarting the server.
-- **Security & guardrails:** Prompt-injection detection at triage, outbound secret/command sanitization, optional constant-time `X-API-Key` auth, per-IP sliding-window rate limiting, and strict CSP (`script-src 'self'`, `style-src 'self'`, `frame-ancestors 'none'`, `object-src 'none'`).
+- **Security & guardrails:** Prompt-injection detection at triage, outbound secret/command sanitization, user/admin roles with constant-time key checks, per-IP sliding-window rate limiting, and strict CSP (`script-src 'self'`, `style-src 'self'`, `frame-ancestors 'none'`, `object-src 'none'`).
 - **Typed MCP SDK v2 server:** Exposes `diagnose_onboarding_blocker` via `from mcp.server.mcpserver import MCPServer` for IDE/agent clients such as Cline.
 
 ## Quickstart
@@ -88,8 +88,10 @@ USE_REDIS_FALLBACK=true
 # GOOGLE_DRIVE_CREDENTIALS=gdrive-service-account.json
 # APP_BASE_URL=http://127.0.0.1:8090
 
-# Optional: API key auth & per-IP rate limiting
-# APP_API_KEY=<YOUR_APP_API_KEY>
+# Access control (see "Access control" below). Generate each key with:
+#   python -c "import secrets; print(secrets.token_urlsafe(32))"
+# APP_API_KEY=<USER_KEY>      # when set, diagnosing requires signing in
+# ADMIN_API_KEY=<ADMIN_KEY>   # required to upload, delete or reindex runbooks
 # RATE_LIMIT_RPM=30
 ```
 
@@ -107,12 +109,21 @@ Verify backend health in PowerShell:
 Invoke-RestMethod http://127.0.0.1:8090/health | Select-Object status, redis_connected, rag_backend, indexed_chunks
 ```
 
+## Access control
+
+| Role | Key | Can do |
+| :--- | :--- | :--- |
+| User | `APP_API_KEY` | Diagnose, list runbooks, view cache stats. If unset, these are public. |
+| Admin | `ADMIN_API_KEY` | Everything above, plus upload, delete and reindex runbooks. If unset, runbook changes are disabled. |
+
+API clients send the key in the `X-API-Key` header. In the web UI, use **Sign In**: the key is exchanged for an 8-hour `HttpOnly` cookie. Changing a key signs out everyone who used it. Keys are shared per role; there are no individual user accounts.
+
 ## Google Drive Runbook Sync
 
 1. Enable the **Google Drive API** in Google Cloud Console and create a Service Account.
 2. Download its JSON key as `gdrive-service-account.json` in the project root (gitignored).
 3. Share your Drive runbooks folder (**Viewer** access) with the service account's `client_email`.
-4. Set `GOOGLE_DRIVE_FOLDER_ID` in `.env` and run with `uvicorn` active:
+4. Set `GOOGLE_DRIVE_FOLDER_ID` and `ADMIN_API_KEY` in `.env` and run with `uvicorn` active:
 
 ```powershell
 uv run python scripts\sync_drive_docs.py
@@ -126,6 +137,8 @@ uv run python scripts\sync_drive_docs.py
 | `GET` | `/health` | Health status, `redis_connected`, `rag_backend`, `indexed_chunks` |
 | `POST` | `/diagnose` | Full 6-stage synchronous diagnosis |
 | `POST` | `/diagnose/stream` | Real-time SSE streaming diagnosis |
+| `POST` | `/auth/login`, `/auth/logout` | Start or end a web UI session |
+| `GET` | `/auth/session` | Current role and whether sign-in is required |
 | `GET` | `/docs/list` | List indexed Markdown runbooks and section counts |
 | `POST` | `/docs/upload` | Upload and index a new `.md` runbook |
 | `DELETE` | `/docs/{filename}` | Safely delete a `.md` runbook (path-traversal protected) |
@@ -164,7 +177,7 @@ gcloud run deploy onboarding-blocker-agent \
 
 ### Render
 1. Connect this GitHub repository as a **Web Service** (Docker runtime).
-2. Set environment variables: `GOOGLE_API_KEY`, `GEMINI_FAST_MODEL`, `GEMINI_PRO_MODEL`, `VECTOR_BACKEND=chroma`, `SKIP_REDIS=true`, `USE_REDIS_FALLBACK=true` (and optional `APP_API_KEY`, `REDIS_URL`).
+2. Set environment variables: `GOOGLE_API_KEY`, `GEMINI_FAST_MODEL`, `GEMINI_PRO_MODEL`, `VECTOR_BACKEND=chroma`, `SKIP_REDIS=true`, `USE_REDIS_FALLBACK=true` (and optional `APP_API_KEY`, `ADMIN_API_KEY`, `REDIS_URL`).
 3. Set the Health Check Path to **`/health`** and deploy.
 
 ## Project Structure
@@ -177,6 +190,8 @@ onboarding-blocker-agent/
 │   ├── graph.py         # LangGraph StateGraph orchestration
 │   ├── cache_rag.py     # ChromaDB / Redis Vector Store + TTL cache
 │   ├── redactor.py      # Deterministic zero-LLM regex PII/secret scrubber
+│   ├── auth.py          # User/admin roles and signed session cookies
+│   ├── grounding.py     # Relevance gate and citation support checks
 │   ├── security.py      # Guardrails, rate limiter, strict CSP middleware
 │   ├── mcp_server.py    # Typed MCP Python SDK v2 server
 │   ├── schemas.py       # Pydantic request/response models
@@ -196,7 +211,10 @@ onboarding-blocker-agent/
 │   └── app.js           # Stepper, SSE stream, Manage Docs drawer, history
 └── tests/
     ├── test_api.py
+    ├── test_auth.py
     ├── test_evals.py
+    ├── test_grounding.py
+    ├── test_isolation.py
     ├── test_mcp.py
     ├── test_redactor.py
     └── test_security.py
@@ -205,6 +223,9 @@ onboarding-blocker-agent/
 ## Security Notes
 
 - Keep `.env`, `gdrive-service-account.json`, `.checkpoints/`, and local ChromaDB persistence directories in `.gitignore`.
-- If you enable `APP_API_KEY`, pass it via the `X-API-Key` header on `/diagnose`, `/docs/upload`, and `/docs/reindex`.
+- Logs are redacted before they enter the graph, so checkpoints only hold redacted text. **Checkpoints written by earlier versions contain raw logs:** delete `.checkpoints/` when upgrading and rotate any credentials that were pasted in.
+- Redaction is pattern-based and cannot catch every secret format. IP addresses are kept because network diagnosis needs them.
+- Cached answers are reused only for the same customer, environment, hint and error codes.
+- "Verified" means each quote appears in a runbook section the model was shown, and the advice shares vocabulary with that section. It is a lexical check, not proof that the advice is correct. Logs that match no runbook are escalated to a human.
 - `DELETE /docs/{filename}` and `sync_drive_docs.py` enforce strict `.md` extensions and resolved parent-directory checks to block path traversal.
 - CSP drops `'unsafe-inline'` by serving all CSS and JS from `/static/styles.css` and `/static/app.js`.

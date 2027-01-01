@@ -9,11 +9,12 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import uvicorn
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from app.auth import SESSION_COOKIE, SESSION_TTL_SECONDS, AccessPolicy
 from app.cache_rag import get_rag_cache_manager
 from app.config import get_settings
 from app.graph import get_onboarding_graph, run_diagnosis, stream_diagnosis
@@ -41,6 +42,10 @@ class DocUploadRequest(BaseModel):
     content: str = Field(..., min_length=20, max_length=200_000)
 
 
+class LoginRequest(BaseModel):
+    key: str = Field(..., min_length=1, max_length=512)
+
+
 def create_app() -> FastAPI:
     """FastAPI application factory."""
     settings = get_settings()
@@ -54,9 +59,10 @@ def create_app() -> FastAPI:
         ),
         lifespan=lifespan,
     )
+    policy = AccessPolicy.from_keys(settings.app_api_key, settings.admin_api_key)
     app.add_middleware(
         SecurityMiddleware,
-        api_key=settings.app_api_key,
+        policy=policy,
         rate_limit_rpm=settings.rate_limit_rpm,
     )
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -65,6 +71,36 @@ def create_app() -> FastAPI:
     @app.get("/", include_in_schema=False)
     def web_ui() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html")
+
+    @app.get("/auth/session", tags=["auth"])
+    def auth_session(request: Request) -> dict[str, object]:
+        """Tell the UI who is signed in and what this deployment requires."""
+        return {
+            "role": policy.role_for_session(request.cookies.get(SESSION_COOKIE, "")),
+            "login_required": policy.user_key is not None,
+            "admin_enabled": policy.admin_key is not None,
+        }
+
+    @app.post("/auth/login", tags=["auth"])
+    def auth_login(payload: LoginRequest, request: Request, response: Response) -> dict[str, str]:
+        role = policy.role_for_key(payload.key.strip())
+        if role is None:
+            raise HTTPException(status_code=401, detail="Invalid key.")
+        # TLS usually ends at the host's proxy (Render, Cloud Run), so check its header too.
+        scheme = request.headers.get("x-forwarded-proto", request.url.scheme)
+        response.set_cookie(
+            SESSION_COOKIE,
+            policy.issue_session(role),
+            max_age=SESSION_TTL_SECONDS,
+            httponly=True,
+            secure=scheme.split(",")[0].strip() == "https",
+            samesite="strict",
+        )
+        return {"role": role}
+
+    @app.post("/auth/logout", status_code=204, tags=["auth"])
+    def auth_logout(response: Response) -> None:
+        response.delete_cookie(SESSION_COOKIE, httponly=True, samesite="strict")
 
     @app.get("/health", response_model=HealthResponse, tags=["system"])
     def health() -> HealthResponse:

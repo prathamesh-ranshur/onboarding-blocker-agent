@@ -47,6 +47,71 @@ let LAST_RESULT = null;
             return `<span class="pill ${cls}">${escapeHtml(text)}</span>`;
         }
 
+        // --- Sign-in: the server keeps the session in an HttpOnly cookie, never readable here ---
+        let SESSION = { role: null, login_required: false, admin_enabled: false };
+
+        function openLogin() {
+            $("login-error").style.display = "none";
+            $("loginModal").classList.remove("hidden");
+            $("login-key").focus();
+        }
+
+        function closeLogin() {
+            $("loginForm").reset();
+            $("loginModal").classList.add("hidden");
+        }
+
+        // fetch() that asks the user to sign in when their session is missing or has expired.
+        async function apiFetch(url, options) {
+            const res = await fetch(url, options);
+            if (res.status === 401) {
+                await loadSession();
+                openLogin();
+                throw new Error("Please sign in and try again.");
+            }
+            return res;
+        }
+
+        async function loadSession() {
+            try {
+                const res = await fetch("/auth/session");
+                if (res.ok) SESSION = await res.json();
+            } catch (_) { }
+            const authBtn = $("btn-auth");
+            authBtn.textContent = SESSION.role ? `Sign Out (${SESSION.role})` : "Sign In";
+            authBtn.classList.toggle("hidden", !SESSION.login_required && !SESSION.admin_enabled);
+            document.querySelectorAll("[data-admin-only]").forEach((el) =>
+                el.classList.toggle("hidden", SESSION.role !== "admin")
+            );
+        }
+
+        $("btn-auth").addEventListener("click", async () => {
+            if (!SESSION.role) return openLogin();
+            await fetch("/auth/logout", { method: "POST" });
+            await loadSession();
+        });
+        $("closeLoginModal").addEventListener("click", closeLogin);
+        $("loginForm").addEventListener("submit", async (e) => {
+            e.preventDefault();
+            const err = $("login-error");
+            err.style.display = "none";
+            try {
+                const res = await fetch("/auth/login", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ key: $("login-key").value })
+                });
+                if (res.status === 429) throw new Error("Too many attempts. Please wait a minute.");
+                if (!res.ok) throw new Error("That key was not accepted.");
+                closeLogin();
+                await loadSession();
+                await loadStats();
+            } catch (ex) {
+                err.textContent = ex.message || "Sign-in failed.";
+                err.style.display = "block";
+            }
+        });
+
         async function loadHealth() {
             try {
                 const res = await fetch("/health");
@@ -67,6 +132,7 @@ let LAST_RESULT = null;
         async function loadStats() {
             try {
                 const res = await fetch("/cache/stats");
+                if (!res.ok) return;
                 const s = await res.json();
                 $("st-exact").textContent = s.exact_hits;
                 $("st-semantic").textContent = s.semantic_hits;
@@ -268,7 +334,7 @@ let LAST_RESULT = null;
 
             const t0 = performance.now();
             try {
-                const res = await fetch("/diagnose/stream", {
+                const res = await apiFetch("/diagnose/stream", {
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
                     body: JSON.stringify(payload)
@@ -343,9 +409,12 @@ let LAST_RESULT = null;
             btn.disabled = true;
             btn.textContent = "Reindexing...";
             try {
-                await fetch("/docs/reindex", { method: "POST" });
+                const res = await apiFetch("/docs/reindex", { method: "POST" });
+                if (!res.ok) throw new Error(await res.text());
                 await loadHealth();
                 await loadStats();
+            } catch (err) {
+                alert("Reindex failed: " + (err.message || err));
             } finally {
                 btn.disabled = false;
                 btn.textContent = "Reindex Docs";
@@ -474,7 +543,7 @@ let LAST_RESULT = null;
         async function loadDocsList() {
             docsList.textContent = "Loading...";
             try {
-                const res = await fetch("/docs/list");
+                const res = await apiFetch("/docs/list");
                 if (!res.ok) throw new Error(await res.text());
                 const data = await res.json();
                 docsList.innerHTML = "";
@@ -503,7 +572,7 @@ let LAST_RESULT = null;
                     del.addEventListener("click", async () => {
                         if (!confirm(`Delete ${file.filename}?`)) return;
                         try {
-                            const dRes = await fetch(`/docs/${encodeURIComponent(file.filename)}`, { method: "DELETE" });
+                            const dRes = await apiFetch(`/docs/${encodeURIComponent(file.filename)}`, { method: "DELETE" });
                             if (!dRes.ok) throw new Error(await dRes.text());
                             await loadDocsList();
                             await loadHealth();
@@ -513,7 +582,8 @@ let LAST_RESULT = null;
                         }
                     });
 
-                    row.append(info, del);
+                    row.append(info);
+                    if (SESSION.role === "admin") row.append(del);
                     docsList.appendChild(row);
                 }
             } catch (err) {
@@ -535,7 +605,7 @@ let LAST_RESULT = null;
             if (!file) return;
             try {
                 const content = await file.text();
-                const res = await fetch("/docs/upload", {
+                const res = await apiFetch("/docs/upload", {
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
                     body: JSON.stringify({ filename: file.name, content })
@@ -555,7 +625,7 @@ let LAST_RESULT = null;
             modalReindexBtn.disabled = true;
             modalReindexBtn.textContent = "Reindexing...";
             try {
-                const res = await fetch("/docs/reindex", { method: "POST" });
+                const res = await apiFetch("/docs/reindex", { method: "POST" });
                 if (!res.ok) throw new Error(await res.text());
                 await loadDocsList();
                 await loadHealth();
@@ -568,6 +638,7 @@ let LAST_RESULT = null;
             }
         });
 
+        loadSession();
         loadHealth();
         loadStats();
         renderHistory();

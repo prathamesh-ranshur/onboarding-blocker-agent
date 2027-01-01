@@ -23,6 +23,19 @@ class RedactionRule:
     placeholder: str
 
 
+# Optional quote around a key or value, including the escaped form found in logged JSON (\\").
+_Q = r"""(?:\\?["'])?"""
+
+# Key names whose value is always a secret. A bounded prefix covers names such as
+# `aws_secret_access_key` and `DB_PASSWORD`; optional separators cover camelCase.
+_SECRET_KEY = (
+    r"(?<![A-Za-z0-9])[A-Za-z0-9_\-.]{0,40}?"
+    r"(?:password|passwd|passphrase|pwd|client[_-]?secret|api[_-]?key|api[_-]?secret|"
+    r"secret[_-]?key|secret[_-]?access[_-]?key|signing[_-]?secret|webhook[_-]?secret|"
+    r"private[_-]?key|(?:access|refresh|id|auth|session|bearer)[_-]?token|"
+    r"session[_-]?id|jsessionid|phpsessid)"
+)
+
 # Ordered from most specific/multi-line secrets to narrower PII patterns.
 REDACTION_RULES: tuple[RedactionRule, ...] = (
     RedactionRule(
@@ -32,6 +45,40 @@ REDACTION_RULES: tuple[RedactionRule, ...] = (
             re.MULTILINE,
         ),
         placeholder="[REDACTED_PRIVATE_KEY]",
+    ),
+    RedactionRule(
+        # Log truncated before the END marker: consume the header and the base64 that follows.
+        name="pem_private_key_truncated",
+        pattern=re.compile(
+            r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----"
+            r"(?:\s*(?:Proc-Type|DEK-Info):[^\n]*)*"
+            r"(?:(?:\s|\\[rn])*[A-Za-z0-9+/=]{12,})?"
+            r"(?:(?:\s|\\[rn])+[A-Za-z0-9+/=]{12,})*"
+        ),
+        placeholder="[REDACTED_PRIVATE_KEY]",
+    ),
+    RedactionRule(
+        name="saml_message",
+        pattern=re.compile(
+            rf"(?i)(\bSAML(?:Response|Request|art){_Q}\s*[:=]\s*{_Q})"
+            r"(?=[A-Za-z+/=%_\-]{0,200}\d)[A-Za-z0-9+/=%_\-]{20,}"
+        ),
+        placeholder=r"\1[REDACTED_SAML_MESSAGE]",
+    ),
+    RedactionRule(
+        name="cookie_header",
+        pattern=re.compile(
+            rf"(?i)(\b(?:set-)?cookie{_Q}\s*[:=]\s*{_Q})"
+            r"[^\s=;,\"'\[]+=[^\s;,\"']*(?:;\s*[^\s=;,\"']+(?:=[^\s;,\"']*)?)*"
+        ),
+        placeholder=r"\1[REDACTED_COOKIE]",
+    ),
+    RedactionRule(
+        name="url_credentials",
+        pattern=re.compile(
+            r"(?i)(\b[a-z][a-z0-9+.\-]{1,20}://[^\s:/@]{0,64}:)(?!\[REDACTED_)[^\s/]{1,200}(?=@)"
+        ),
+        placeholder=r"\1[REDACTED_SECRET]",
     ),
     RedactionRule(
         name="jwt_token",
@@ -61,6 +108,11 @@ REDACTION_RULES: tuple[RedactionRule, ...] = (
         placeholder="[REDACTED_GOOGLE_API_KEY]",
     ),
     RedactionRule(
+        name="stripe_key",
+        pattern=re.compile(r"\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{8,}\b"),
+        placeholder="[REDACTED_STRIPE_KEY]",
+    ),
+    RedactionRule(
         name="openai_or_generic_sk_key",
         pattern=re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_\-]{16,}\b"),
         placeholder="[REDACTED_API_KEY]",
@@ -78,18 +130,43 @@ REDACTION_RULES: tuple[RedactionRule, ...] = (
     RedactionRule(
         name="authorization_bearer_header",
         pattern=re.compile(
-            r"(?i)(Authorization\s*:\s*(?:Bearer|Basic|Token)\s+)(?!\[REDACTED_)([A-Za-z0-9._\-+/=]{8,})"
+            rf"(?i)(Authorization{_Q}\s*[:=]\s*{_Q}(?:Bearer|Basic|Token)\s+)"
+            r"(?!\[REDACTED_)([A-Za-z0-9._~\-+/=]{8,})"
         ),
         placeholder=r"\1[REDACTED_AUTH_TOKEN]",
     ),
     RedactionRule(
+        # Requires a digit so prose such as "Bearer authentication-required" survives.
+        name="bare_bearer_token",
+        pattern=re.compile(
+            r"(?i)(\bBearer\s+)(?=[A-Za-z._~\-+/=]{0,200}\d)[A-Za-z0-9._~\-+/=]{16,}"
+        ),
+        placeholder=r"\1[REDACTED_AUTH_TOKEN]",
+    ),
+    RedactionRule(
+        # Quoted values run to the closing quote, so spaces, punctuation and \\" are covered.
+        name="secret_quoted_value",
+        pattern=re.compile(
+            rf"""(?i)({_SECRET_KEY}{_Q}\s*[:=]\s*(["']))(?!\[REDACTED_)"""
+            r"""(?:\\[^\r\n]|(?!\2)[^\\\r\n])+"""
+        ),
+        placeholder=r"\1[REDACTED_SECRET]",
+    ),
+    RedactionRule(
+        # Same, for JSON embedded in a string, where the delimiter itself is \\".
+        name="secret_escaped_quoted_value",
+        pattern=re.compile(
+            rf"""(?i)({_SECRET_KEY}{_Q}\s*[:=]\s*\\["'])(?!\[REDACTED_)"""
+            r"""(?:\\\\\\["']|(?!\\["'])[^\r\n])+"""
+        ),
+        placeholder=r"\1[REDACTED_SECRET]",
+    ),
+    RedactionRule(
         name="secret_kv_pair",
         pattern=re.compile(
-            r"(?i)(\b(?:password|passwd|pwd|client_secret|api_key|api_secret|secret_key|"
-            r"signing_secret|access_token|refresh_token|private_key|x-api-key)"
-            r"\s*[:=]\s*['\"]?)(?!\[REDACTED_)([^\s'\",;\[\]\}]{4,})(['\"]?)"
+            rf"(?i)({_SECRET_KEY}{_Q}\s*[:=]\s*)(?!\[REDACTED_)([^\s'\",;\[\]\}}&]{{4,}})"
         ),
-        placeholder=r"\1[REDACTED_SECRET]\3",
+        placeholder=r"\1[REDACTED_SECRET]",
     ),
     RedactionRule(
         name="ssn",
@@ -98,7 +175,7 @@ REDACTION_RULES: tuple[RedactionRule, ...] = (
     ),
     RedactionRule(
         name="email_address",
-        pattern=re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b"),
+        pattern=re.compile(r"\b[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b"),
         placeholder="[REDACTED_EMAIL]",
     ),
     RedactionRule(

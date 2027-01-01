@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from app.redactor import has_unredacted_secrets, redact_text
 
 
@@ -78,3 +80,46 @@ def test_redactor_is_deterministic_and_idempotent() -> None:
     assert first.sha256_redacted == second.sha256_redacted
     assert idempotent.total_redactions == 0
     assert idempotent.redacted_text == first.redacted_text
+
+
+@pytest.mark.parametrize(
+    ("text", "secret"),
+    [
+        ('{"password": "Hunter2 Se,cret!"}', "Hunter2"),
+        (r'{"password": "ab\"tail99"}', "tail99"),
+        (r'body="{\"client_secret\":\"abcDEF123\"}"', "abcDEF123"),
+        ("DB_PASSWORD=abcd1234", "abcd1234"),
+        ("aws_secret_access_key=wJalrXUtnFEMI/K7MDENG", "wJalrXUtnFEMI"),
+        ("token used: Bearer abcdef1234567890abcdef", "abcdef1234567890"),
+        ('"Authorization": "Bearer abcdefghijkl"', "abcdefghijkl"),
+        ("sk_live_" + "51HabcdefghijklmnopQR", "51Habcdefghijk"),
+        ("Cookie: theme=dark; session=abcdef123456", "abcdef123456"),
+        ("SAMLResponse=PHNhbWxwOlJlc3BvbnNlIHhtbG5z", "PHNhbWxw"),
+        ("postgres://admin:S3cret@Pw@localhost:5432/x", "S3cret"),
+        ("-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\nQ0FOQVJZQ0FOQVJZ", "Q0FOQVJZ"),
+        (r"-----BEGIN PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\nQ0FOQVJZQ0FOQVJZ", "Q0FOQVJZ"),
+    ],
+)
+def test_redacts_common_secret_formats(text: str, secret: str) -> None:
+    result = redact_text(text)
+    assert secret not in result.redacted_text
+    assert redact_text(result.redacted_text).redacted_text == result.redacted_text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "WWW-Authenticate: Bearer authentication-required",
+        "ERR_SAML_ACS_MISMATCH SAMLResponse Destination https://auth.acmecloud.io/v1/sso/acs/",
+        "GET https://api.example.com:443/v1/users returned 403",
+    ],
+)
+def test_keeps_diagnostic_text(text: str) -> None:
+    assert redact_text(text).redacted_text == text
+
+
+def test_redaction_keeps_text_around_the_secret() -> None:
+    text = '{"password": "x1", "code": "ERR_A"} Cookie: s=1; t=2 ERR_SAML_CLOCK_SKEW'
+    redacted = redact_text(text).redacted_text
+    assert '"code": "ERR_A"' in redacted
+    assert redacted.endswith("ERR_SAML_CLOCK_SKEW")

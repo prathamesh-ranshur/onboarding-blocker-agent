@@ -42,7 +42,8 @@
             <span id="pill-rag" class="pill">rag: ...</span>
             <span id="pill-cag" class="pill">cag: ...</span>
             <span id="pill-chunks" class="pill">chunks: -</span>
-            <button id="btn-reindex" type="button">Reindex Docs</button>
+            <button id="btn-auth" type="button" class="hidden">Sign In</button>
+            <button id="btn-reindex" type="button" class="hidden" data-admin-only>Reindex Docs</button>
             <button id="manageDocsBtn" type="button">Manage Docs</button>
             <a href="/docs" target="_blank" class="docs-link"><button type="button">API Docs</button></a>
         </div>
@@ -251,13 +252,31 @@
                 <h3 id="docsModalTitle">KNOWLEDGE BASE DOCS</h3>
                 <button id="closeDocsModal" type="button" class="btn-ghost">Close</button>
             </div>
-            <div class="modal-actions">
+            <div class="modal-actions hidden" data-admin-only>
                 <label class="btn-gold" for="docUploadInput">+ Upload .md</label>
                 <input id="docUploadInput" type="file" accept=".md" hidden />
                 <button id="modalReindexBtn" type="button" class="btn-ghost">Reindex All</button>
             </div>
             <div id="docsList" class="docs-list"></div>
         </div>
+    </div>
+
+    <div id="loginModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="loginModalTitle">
+        <form id="loginForm" class="modal-card login-card">
+            <div class="modal-header">
+                <h3 id="loginModalTitle">SIGN IN</h3>
+                <button id="closeLoginModal" type="button" class="btn-ghost">Close</button>
+            </div>
+            <div class="field">
+                <label for="login-key">Access key</label>
+                <input id="login-key" type="password" autocomplete="current-password" required />
+            </div>
+            <div id="login-error" class="error-banner" role="alert"></div>
+            <div class="actions">
+                <span class="hint">User keys can diagnose. Admin keys can also manage runbooks.</span>
+                <button class="primary" type="submit">Sign In</button>
+            </div>
+        </form>
     </div>
 
     <script src="/static/app.js" defer></script>

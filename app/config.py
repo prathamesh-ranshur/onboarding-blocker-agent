@@ -73,6 +73,7 @@ class Settings(BaseSettings):
 
     # Security middleware
     app_api_key: str | None = Field(default=None)
+    admin_api_key: str | None = Field(default=None)
     rate_limit_rpm: int = Field(default=30, ge=1, le=600)
 
     @property

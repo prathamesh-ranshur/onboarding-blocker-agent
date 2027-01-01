@@ -1,4 +1,4 @@
-"""Hybrid RAG (RedisVectorStore) + CAG (Gemini Context Cache + RedisSemanticCache).
+"""Hybrid RAG (RedisVectorStore) + CAG (Gemini Context Cache).
 
 Automatically falls back to an in-memory BM25 + cosine-similarity hybrid retriever
 and a Python TTL exact/semantic cache whenever Redis is unreachable and
@@ -8,6 +8,7 @@ and a Python TTL exact/semantic cache whenever Redis is unreachable and
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import math
 import re
@@ -19,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from app.config import Settings, get_settings
+from app.grounding import relevance_score
 from app.schemas import BlockerCategory, CacheStatsResponse, RetrievedChunk
 
 logger = logging.getLogger(__name__)
@@ -52,8 +54,30 @@ class DocChunk:
     tokens: list[str]
 
 
+@dataclass(frozen=True)
+class CacheScope:
+    """Boundary a cached diagnosis never crosses: tenant, environment, hint, error codes."""
+
+    customer_id: str
+    environment: str
+    integration_hint: str | None
+    error_codes: tuple[str, ...]
+
+    @property
+    def digest(self) -> str:
+        """Unambiguous, hashed so customer identifiers never appear in cache keys."""
+        fields = [
+            self.customer_id,
+            self.environment,
+            self.integration_hint,
+            list(self.error_codes),
+        ]
+        return hashlib.sha256(json.dumps(fields).encode("utf-8")).hexdigest()
+
+
 @dataclass
 class _TTLCacheEntry:
+    scope: CacheScope
     value: dict[str, Any]
     expires_at: float
     query_tokens: Counter[str]
@@ -90,21 +114,33 @@ class InMemoryTTLCache:
         entry = self._store.get(key)
         return dict(entry.value) if entry else None
 
-    def get_semantic(self, query_text: str) -> dict[str, Any] | None:
+    def get_semantic(self, scope: CacheScope, query_text: str) -> dict[str, Any] | None:
+        """Return the closest entry in the same scope, or None.
+
+        Without an error code, near-identical logs (401 vs 403) can have different causes,
+        so those are only ever served from the exact cache.
+        """
+        if not scope.error_codes:
+            return None
         self._evict_expired()
         q_tokens = Counter(_tokenize(query_text))
         best_score = 0.0
         best_val: dict[str, Any] | None = None
         for entry in self._store.values():
+            if entry.scope != scope:
+                continue
             sim = self._cosine(q_tokens, entry.query_tokens)
             if sim >= self.semantic_threshold and sim > best_score:
                 best_score = sim
                 best_val = dict(entry.value)
         return best_val
 
-    def set(self, key: str, query_text: str, value: dict[str, Any]) -> None:
+    def set(
+        self, key: str, scope: CacheScope, query_text: str, value: dict[str, Any]
+    ) -> None:
         self._evict_expired()
         self._store[key] = _TTLCacheEntry(
+            scope=scope,
             value=dict(value),
             expires_at=time.monotonic() + self.ttl_seconds,
             query_tokens=Counter(_tokenize(query_text)),
@@ -151,6 +187,10 @@ class InMemoryHybridRetriever:
             norm = math.sqrt(sum(v * v for v in vec.values())) or 1.0
             self._tf_idf_vecs.append(vec)
             self._tf_idf_norms.append(norm)
+
+    def idf(self, term: str) -> float:
+        """Smoothed inverse document frequency over runbook chunks."""
+        return math.log((len(self.chunks) + 1) / (self._doc_freqs.get(term, 0) + 1)) + 1.0
 
     def _bm25_scores(self, query_tokens: list[str]) -> list[float]:
         n_docs = max(len(self.chunks), 1)
@@ -262,8 +302,6 @@ class HybridRAGCacheManager:
 
         self._redis_client: Any = None
         self._redis_vector_store: Any = None
-        self._redis_exact_cache: Any = None
-        self._redis_semantic_cache: Any = None
         self._chroma_client: Any = None
         self._chroma_collection: Any = None
 
@@ -371,14 +409,8 @@ class HybridRAGCacheManager:
 
         try:
             from langchain_core.documents import Document
-            from langchain_core.globals import set_llm_cache
             from langchain_google_genai import GoogleGenerativeAIEmbeddings
-            from langchain_redis import (
-                RedisCache,
-                RedisConfig,
-                RedisSemanticCache,
-                RedisVectorStore,
-            )
+            from langchain_redis import RedisConfig, RedisVectorStore
 
             embeddings = GoogleGenerativeAIEmbeddings(
                 model=self.settings.gemini_embedding_model,
@@ -408,17 +440,12 @@ class HybridRAGCacheManager:
             if lc_docs:
                 self._redis_vector_store.add_documents(lc_docs)
 
-            self._redis_exact_cache = RedisCache(redis_url=self.settings.redis_url)
-            self._redis_semantic_cache = RedisSemanticCache(
-                embeddings=embeddings,
-                redis_url=self.settings.redis_url,
-                distance_threshold=round(1.0 - self.settings.semantic_cache_threshold, 4),
-            )
-            set_llm_cache(self._redis_semantic_cache)
-            logger.info("Initialized RedisVectorStore + RedisSemanticCache.")
+            # Deliberately no global LangChain LLM cache: it matches on prompt similarity alone,
+            # so it would serve one tenant's model output to another.
+            logger.info("Initialized RedisVectorStore.")
         except Exception as exc:
             logger.warning(
-                "Could not initialize RedisVectorStore/RedisSemanticCache (%s); "
+                "Could not initialize RedisVectorStore (%s); "
                 "using in-memory hybrid retriever.",
                 exc,
             )
@@ -633,12 +660,35 @@ class HybridRAGCacheManager:
 
         return self._memory_retriever.search(query=query, top_k=k, category=category)
 
-    def lookup_cache(self, exact_key: str, query_text: str) -> tuple[dict[str, Any] | None, str]:
+    def retrieve_relevant(
+        self, log: str, query: str, category: BlockerCategory | None = None
+    ) -> list[RetrievedChunk]:
+        """Retrieve chunks that plausibly address the log, best first; empty when none do.
+
+        Keyword hits are merged in because vector ranking alone can miss an exact error code.
+        """
+        k = self.settings.rag_top_k
+        candidates = {
+            (c.source_file, c.section, c.content): c
+            for c in (
+                *self._memory_retriever.search(query=query, top_k=k, category=category),
+                *self.retrieve(query=query, category=category),
+            )
+        }
+        scored = [
+            (relevance_score(log, c.content, self._memory_retriever.idf), c)
+            for c in candidates.values()
+        ]
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        return [c for score, c in scored[:k] if score > 0]
+
+    def lookup_cache(
+        self, scope: CacheScope, log_sha256: str, query_text: str
+    ) -> tuple[dict[str, Any] | None, str]:
         """Check exact cache first, then semantic cache. Returns (payload, layer)."""
+        exact_key = f"{scope.digest}:{log_sha256}"
         if self._redis_client is not None:
             try:
-                import json
-
                 raw = self._redis_client.get(f"obo:exact:{exact_key}")
                 if raw:
                     self.exact_hits += 1
@@ -651,7 +701,7 @@ class HybridRAGCacheManager:
             self.exact_hits += 1
             return exact, "exact"
 
-        semantic = self._memory_cache.get_semantic(query_text)
+        semantic = self._memory_cache.get_semantic(scope, query_text)
         if semantic is not None:
             self.semantic_hits += 1
             return semantic, "semantic"
@@ -659,13 +709,14 @@ class HybridRAGCacheManager:
         self.misses += 1
         return None, "none"
 
-    def store_cache(self, exact_key: str, query_text: str, payload: dict[str, Any]) -> None:
+    def store_cache(
+        self, scope: CacheScope, log_sha256: str, query_text: str, payload: dict[str, Any]
+    ) -> None:
         """Store verified diagnosis in both Redis (if connected) and local TTL cache."""
-        self._memory_cache.set(exact_key, query_text, payload)
+        exact_key = f"{scope.digest}:{log_sha256}"
+        self._memory_cache.set(exact_key, scope, query_text, payload)
         if self._redis_client is not None:
             try:
-                import json
-
                 self._redis_client.setex(
                     f"obo:exact:{exact_key}",
                     self.settings.cache_ttl_seconds,

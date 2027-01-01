@@ -16,13 +16,13 @@ from app.agents import (
     citation_verifier_node,
     cors_network_specialist_node,
     general_specialist_node,
-    redact_node,
     retrieve_node,
     sso_specialist_node,
     triage_node,
     webhooks_specialist_node,
 )
 from app.config import Settings, get_settings
+from app.redactor import redact_text
 from app.schemas import AgentGraphState, CitationItem, DiagnoseRequest, DiagnoseResponse
 
 logger = logging.getLogger(__name__)
@@ -94,7 +94,6 @@ class _FallbackCompiledGraph:
 
     def invoke(self, state: AgentGraphState, config: dict[str, Any] | None = None) -> AgentGraphState:
         current: dict[str, Any] = dict(state)
-        current.update(redact_node(current))  # type: ignore[arg-type]
         current.update(cache_lookup_node(current))  # type: ignore[arg-type]
         if route_after_cache(current) == "hit":  # type: ignore[arg-type]
             return current  # type: ignore[return-value]
@@ -130,7 +129,6 @@ def build_onboarding_graph(settings: Settings | None = None) -> Any:
         from langgraph.graph import END, START, StateGraph
 
         builder: StateGraph[AgentGraphState] = StateGraph(AgentGraphState)
-        builder.add_node("redact", redact_node)
         builder.add_node("cache_lookup", cache_lookup_node)
         builder.add_node("triage", triage_node)
         builder.add_node("retrieve", retrieve_node)
@@ -142,8 +140,7 @@ def build_onboarding_graph(settings: Settings | None = None) -> Any:
         builder.add_node("verify_citations", citation_verifier_node)
         builder.add_node("cache_store", cache_store_node)
 
-        builder.add_edge(START, "redact")
-        builder.add_edge("redact", "cache_lookup")
+        builder.add_edge(START, "cache_lookup")
         builder.add_conditional_edges(
             "cache_lookup",
             route_after_cache,
@@ -199,21 +196,50 @@ def get_onboarding_graph() -> Any:
     return _COMPILED_GRAPH
 
 
+def _initial_state(request: DiagnoseRequest, request_id: str, thread_id: str) -> AgentGraphState:
+    """Redact the log and build the graph input.
+
+    SECURITY: the checkpointer writes graph state to disk, so the raw log must never enter it.
+    Every result field is reset because a reused thread_id resumes from its last checkpoint.
+    """
+    redaction = redact_text(request.raw_log)
+    return {
+        "request_id": request_id,
+        "thread_id": thread_id,
+        "customer_id": request.customer_id,
+        "environment": request.environment,
+        "integration_hint": request.integration_hint,
+        "redacted_log": redaction.redacted_text,
+        "redaction_count": redaction.total_redactions,
+        "redaction_sha256": redaction.sha256_redacted,
+        "cache_hit": False,
+        "cache_layer": "none",
+        "category": "unknown",
+        "severity": "medium",
+        "error_codes": [],
+        "triage_summary": "",
+        "needs_deep_diagnosis": True,
+        "retrieved_chunks": [],
+        "root_cause": "",
+        "remediation_steps": [],
+        "verification_command": "",
+        "citations": [],
+        "all_citations_verified": False,
+        "verification_feedback": "",
+        "retry_count": 0,
+        "model_used": "offline-deterministic-fallback",
+        "confidence": 0.0,
+        "escalate_to_human": False,
+    }
+
+
 def run_diagnosis(request: DiagnoseRequest) -> DiagnoseResponse:
     """Execute the multi-agent graph end-to-end and return a typed DiagnoseResponse."""
     graph = get_onboarding_graph()
     request_id = f"req_{uuid.uuid4().hex[:12]}"
     thread_id = request.thread_id or f"thr_{request.customer_id}_{uuid.uuid4().hex[:8]}"
 
-    initial_state: AgentGraphState = {
-        "request_id": request_id,
-        "thread_id": thread_id,
-        "customer_id": request.customer_id,
-        "environment": request.environment,
-        "raw_log": request.raw_log,
-        "integration_hint": request.integration_hint,
-        "retry_count": 0,
-    }
+    initial_state = _initial_state(request, request_id, thread_id)
 
     final_state: AgentGraphState = graph.invoke(
         initial_state,
@@ -252,19 +278,11 @@ def stream_diagnosis(request: DiagnoseRequest):
     request_id = f"req_{uuid.uuid4().hex[:12]}"
     thread_id = request.thread_id or f"thr_{request.customer_id}_{uuid.uuid4().hex[:8]}"
 
-    initial_state: AgentGraphState = {
-        "request_id": request_id,
-        "thread_id": thread_id,
-        "customer_id": request.customer_id,
-        "environment": request.environment,
-        "raw_log": request.raw_log,
-        "integration_hint": request.integration_hint,
-        "retry_count": 0,
-    }
+    started = time.perf_counter()
+    initial_state = _initial_state(request, request_id, thread_id)
     config = {"configurable": {"thread_id": thread_id}}
     merged: dict[str, Any] = dict(initial_state)
     node_to_step = {
-        "redact": "redact",
         "cache_lookup": "cache",
         "triage": "triage",
         "retrieve": "rag",
@@ -275,8 +293,10 @@ def stream_diagnosis(request: DiagnoseRequest):
         "general_specialist": "specialist",
         "verify_citations": "verify",
     }
-    stage_timings_ms: dict[str, int] = {}
     last_ts = time.perf_counter()
+    redact_ms = max(0, round((last_ts - started) * 1000))
+    stage_timings_ms: dict[str, int] = {"redact": redact_ms}
+    yield {"event": "stage", "node": "redact", "elapsed_ms": redact_ms}
 
     for update in graph.stream(initial_state, config=config, stream_mode="updates"):
         now = time.perf_counter()

@@ -6,9 +6,14 @@ import logging
 import re
 from typing import Any
 
-from app.cache_rag import get_rag_cache_manager
+from app.cache_rag import CacheScope, get_rag_cache_manager
 from app.config import Settings, get_settings
-from app.redactor import redact_text
+from app.grounding import (
+    extract_error_codes,
+    is_substantive_quote,
+    normalize_text,
+    unsupported_claims,
+)
 from app.schemas import (
     AgentGraphState,
     BlockerCategory,
@@ -20,8 +25,6 @@ from app.schemas import (
 from app.security import check_prompt_injection, sanitize_output_fields
 
 logger = logging.getLogger(__name__)
-
-_ERROR_CODE_RE = re.compile(r"\bERR_[A-Z0-9_]{3,}\b")
 
 _CATEGORY_KEYWORDS: dict[BlockerCategory, tuple[str, ...]] = {
     "sso": (
@@ -100,25 +103,13 @@ _HIGH_CODES = {
 }
 
 
-def _normalize_ws(text: str) -> str:
-    return re.sub(r"\s+", " ", text.replace("`", "")).strip().lower()
-
-
-def _extract_error_codes(text: str) -> list[str]:
-    seen: list[str] = []
-    for code in _ERROR_CODE_RE.findall(text):
-        if code not in seen:
-            seen.append(code)
-    return seen
-
-
 def _classify_deterministic(
     redacted_log: str,
     environment: str,
     hint: BlockerCategory | None,
 ) -> TriageResult:
     lower = redacted_log.lower()
-    error_codes = _extract_error_codes(redacted_log)
+    error_codes = extract_error_codes(redacted_log)
 
     scores: dict[BlockerCategory, int] = {
         "sso": 0,
@@ -194,9 +185,10 @@ def _extract_steps_and_command(chunk_content: str) -> tuple[str, list[str], str,
         lines[1] if len(lines) > 1 else chunk_content[:240].strip()
     )
     if not steps:
+        # No numbered steps in this section: restate its requirements, never invent advice.
         steps = [
-            "Verify tenant configuration against the cited AcmeCloud setup guide.",
-            "Re-run the onboarding check after updating the mismatched configuration.",
+            f"Check your setup against the runbook: {sentence}"
+            for sentence in re.split(r"(?<=[.!?])\s+", root_cause)
         ]
 
     # Pick a clean verbatim substring directly from the chunk for guaranteed verification
@@ -206,7 +198,7 @@ def _extract_steps_and_command(chunk_content: str) -> tuple[str, list[str], str,
             not line.startswith("#")
             and not line.startswith("```")
             and not line.startswith("**")
-            and len(line) >= 25
+            and is_substantive_quote(line[:160])
         ):
             quote_candidate = line[:160].strip()
             break
@@ -246,22 +238,24 @@ def _build_pro_llm(settings: Settings, cached_content: str | None = None) -> Any
 # ---------------------------------------------------------------------------
 
 
-def redact_node(state: AgentGraphState) -> dict[str, Any]:
-    """Node 1: Deterministic regex PII/secret scrubber (ZERO LLM calls)."""
-    result = redact_text(state["raw_log"])
-    return {
-        "redacted_log": result.redacted_text,
-        "redaction_count": result.total_redactions,
-        "redaction_sha256": result.sha256_redacted,
-        "retry_count": state.get("retry_count", 0),
-    }
+def _cache_scope(state: AgentGraphState) -> CacheScope:
+    """Everything that must match before one diagnosis may be reused for another log."""
+    return CacheScope(
+        customer_id=state["customer_id"],
+        environment=state["environment"],
+        integration_hint=state.get("integration_hint"),
+        error_codes=tuple(sorted(extract_error_codes(state["redacted_log"]))),
+    )
 
 
 def cache_lookup_node(state: AgentGraphState) -> dict[str, Any]:
-    """Node 2: Check Redis / in-memory exact + semantic cache using redacted log only."""
+    """Node 1: Check Redis / in-memory exact + semantic cache using redacted log only."""
     manager = get_rag_cache_manager()
-    exact_key = f"{state['environment']}:{state['redaction_sha256']}"
-    cached, layer = manager.lookup_cache(exact_key=exact_key, query_text=state["redacted_log"])
+    cached, layer = manager.lookup_cache(
+        scope=_cache_scope(state),
+        log_sha256=state["redaction_sha256"],
+        query_text=state["redacted_log"],
+    )
 
     if cached is not None:
         return {
@@ -276,7 +270,7 @@ def cache_lookup_node(state: AgentGraphState) -> dict[str, Any]:
 
 
 def triage_node(state: AgentGraphState) -> dict[str, Any]:
-    """Node 3: Fast-tier triage agent (GEMINI_FAST_MODEL or deterministic fallback)."""
+    """Node 2: Fast-tier triage agent (GEMINI_FAST_MODEL or deterministic fallback)."""
     guard = check_prompt_injection(state["redacted_log"])
     if not guard.allowed:
         return {
@@ -337,11 +331,14 @@ def triage_node(state: AgentGraphState) -> dict[str, Any]:
 
 
 def retrieve_node(state: AgentGraphState) -> dict[str, Any]:
-    """Node 4: Hybrid RAG retrieval grounded in AcmeCloud setup docs."""
+    """Node 3: Hybrid RAG retrieval grounded in AcmeCloud setup docs."""
     manager = get_rag_cache_manager()
     error_codes = " ".join(state.get("error_codes", []))
     query = f"{error_codes} {state.get('triage_summary', '')} {state['redacted_log'][:600]}".strip()
-    chunks = manager.retrieve(query=query, category=state.get("category"))
+    # Relevance is judged on the customer's log alone: the triage summary is model output.
+    chunks = manager.retrieve_relevant(
+        log=state["redacted_log"], query=query, category=state.get("category")
+    )
     return {
         "retrieved_chunks": [c.model_dump() for c in chunks],
     }
@@ -353,6 +350,24 @@ def _run_specialist(domain_label: str, state: AgentGraphState) -> dict[str, Any]
     manager = get_rag_cache_manager()
     chunks = state.get("retrieved_chunks", [])
     feedback = state.get("verification_feedback", "")
+
+    # No relevant runbook: escalate instead of letting a model (or the extractor) guess.
+    if not chunks:
+        return {
+            "root_cause": (
+                "Unable to match the customer log to a known AcmeCloud setup guide. "
+                "Manual FDE triage is required."
+            ),
+            "remediation_steps": [
+                "Request full un-truncated HTTP response headers and correlation ID from the customer.",
+                "Verify tenant environment and integration configuration in AcmeCloud Admin Console.",
+            ],
+            "verification_command": "",
+            "citations": [],
+            "confidence": 0.0,
+            "model_used": "no-relevant-runbook",
+            "escalate_to_human": True,
+        }
 
     if settings.llm_enabled:
         try:
@@ -374,10 +389,11 @@ def _run_specialist(domain_label: str, state: AgentGraphState) -> dict[str, Any]
                 f"Retrieved Documentation Context:\n{context_block}\n\n"
                 "Provide root_cause, step-by-step remediation_steps, verification_command, "
                 "and citations containing EXACT source_file, section, and verbatim quote "
-                "copied word-for-word from the documentation."
+                "copied word-for-word from the documentation. Each quote must be a full sentence "
+                "from the retrieved context that supports the root cause or a step."
             )
             if feedback:
-                user_prompt += f"\n\nPrevious citation verification failed: {feedback}. Fix all quotes to be exact verbatim substrings."
+                user_prompt += f"\n\nPrevious verification failed: {feedback}. Use exact verbatim quotes and only advice found in the cited sections."
 
             diagnosis: SpecialistDiagnosis = llm.invoke(user_prompt)
             return {
@@ -397,23 +413,6 @@ def _run_specialist(domain_label: str, state: AgentGraphState) -> dict[str, Any]
             )
 
     # Grounded deterministic fallback using top retrieved chunk(s)
-    if not chunks:
-        return {
-            "root_cause": (
-                "Unable to match the customer log to a known AcmeCloud setup guide error code. "
-                "Manual FDE triage is required."
-            ),
-            "remediation_steps": [
-                "Request full un-truncated HTTP response headers and correlation ID from the customer.",
-                "Verify tenant environment and integration configuration in AcmeCloud Admin Console.",
-            ],
-            "verification_command": "",
-            "citations": [],
-            "confidence": 0.35,
-            "model_used": "offline-deterministic-fallback",
-            "escalate_to_human": True,
-        }
-
     top_chunk = chunks[0]
     root_cause, steps, cmd, quote = _extract_steps_and_command(top_chunk["content"])
     citations = [
@@ -455,39 +454,53 @@ def general_specialist_node(state: AgentGraphState) -> dict[str, Any]:
 
 
 def citation_verifier_node(state: AgentGraphState) -> dict[str, Any]:
-    """Node 6: 100% deterministic Python citation verifier (NO LLM)."""
-    manager = get_rag_cache_manager()
-    raw_citations = state.get("citations", [])
+    """Node 5: 100% deterministic Python citation verifier (NO LLM).
+
+    A citation is verified when a substantive quote appears verbatim in a section the model
+    was actually shown. The diagnosis is verified when every citation is, and the root cause
+    and steps are supported by the cited sections.
+    """
+    sections: dict[tuple[str, str], str] = {}
+    shown = [(c["source_file"], c["section"], c["content"]) for c in state.get("retrieved_chunks", [])]
+    if state.get("cache_layer") == "cag":
+        # With Gemini context caching the model is shown every runbook, not just these chunks.
+        shown += [(c.source_file, c.section, c.content) for c in get_rag_cache_manager().chunks]
+    for source_file, section, content in shown:
+        key = (source_file, normalize_text(section))
+        sections[key] = f"{sections.get(key, '')}\n{content}"
 
     verified_list: list[dict[str, Any]] = []
+    evidence: list[str] = []
     failures: list[str] = []
 
-    for item in raw_citations:
+    for item in state.get("citations", []):
         src = item.get("source_file", "")
         section = item.get("section", "")
         quote = item.get("quote", "")
+        content = sections.get((src, normalize_text(section.lstrip("# "))))
 
-        doc_text = manager.raw_docs.get(src)
-        if doc_text is None:
-            failures.append(f"Unknown source_file '{src}'")
-            verified_list.append({**item, "verified": False})
-            continue
+        problem = ""
+        if content is None:
+            problem = f"'{src}' ('{section}') is not a retrieved section"
+        elif not is_substantive_quote(quote):
+            problem = f"Quote from '{src}' ('{section}') is too short to support a diagnosis"
+        elif normalize_text(quote) not in normalize_text(content):
+            problem = f"Quote not found in '{src}' ('{section}')"
+        else:
+            evidence.append(content)
 
-        norm_doc = _normalize_ws(doc_text)
-        norm_quote = _normalize_ws(quote)
-        valid_sections = {_normalize_ws(s) for s in manager.doc_sections.get(src, [])}
+        if problem:
+            failures.append(problem)
+        verified_list.append({**item, "verified": not problem})
 
-        quote_ok = bool(norm_quote) and norm_quote in norm_doc
-        section_ok = (not valid_sections) or (_normalize_ws(section) in valid_sections) or (
-            _normalize_ws(section) in norm_doc
+    if verified_list and not failures:
+        failures = unsupported_claims(
+            state.get("root_cause", ""),
+            state.get("remediation_steps", []),
+            "\n".join(evidence),
         )
 
-        is_valid = quote_ok and section_ok
-        if not is_valid:
-            failures.append(f"Quote or section mismatch in '{src}' ('{section}')")
-        verified_list.append({**item, "verified": is_valid})
-
-    all_verified = bool(verified_list) and all(c["verified"] for c in verified_list)
+    all_verified = bool(verified_list) and not failures
     retry_count = state.get("retry_count", 0)
     escalate = state.get("escalate_to_human", False) or (not all_verified and retry_count >= 1)
 
@@ -512,12 +525,11 @@ def citation_verifier_node(state: AgentGraphState) -> dict[str, Any]:
 
 
 def cache_store_node(state: AgentGraphState) -> dict[str, Any]:
-    """Node 7: Persist verified diagnosis into exact + semantic cache."""
+    """Node 6: Persist verified diagnosis into exact + semantic cache."""
     if not state.get("all_citations_verified", False):
         return {}
 
     manager = get_rag_cache_manager()
-    exact_key = f"{state['environment']}:{state['redaction_sha256']}"
     cacheable = {
         "category": state["category"],
         "severity": state["severity"],
@@ -532,7 +544,8 @@ def cache_store_node(state: AgentGraphState) -> dict[str, Any]:
         "escalate_to_human": state.get("escalate_to_human", False),
     }
     manager.store_cache(
-        exact_key=exact_key,
+        scope=_cache_scope(state),
+        log_sha256=state["redaction_sha256"],
         query_text=state["redacted_log"],
         payload=cacheable,
     )
